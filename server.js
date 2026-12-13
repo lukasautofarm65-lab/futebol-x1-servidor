@@ -1056,6 +1056,7 @@ const START_COINS = 340, START_DIAMONDS = 20;
 const SKIN_CATALOG = {
   neon: { coins: 0 }, branco: { coins: 300 }, listras: { coins: 600 },
   ouro: { diamonds: 15 }, fogo: { diamonds: 30 },
+  mestre: { master: true }, // exclusiva: so ao alcancar 2020 pts
 };
 const MISSION_DEFS = [
   { id: 'play1', key: 'play', target: 1, reward: { coins: 40, diamonds: 0 },
@@ -1213,6 +1214,8 @@ function normalizePlayer(p) {
   p.skinsOwned = Array.isArray(p.skinsOwned)
     ? [...new Set(p.skinsOwned.filter(s => SKIN_CATALOG[s]))] : [];
   if (!p.skinsOwned.includes('neon')) p.skinsOwned.unshift('neon');
+  if ((p.points||0) >= 2020 && !p.skinsOwned.includes('mestre'))
+    p.skinsOwned.push('mestre'); // exclusiva de Mestre, permanente
   if (!p.skinsOwned.includes(p.equippedSkin)) p.equippedSkin = 'neon';
   const idList = v => Array.isArray(v)
     ? [...new Set(v.filter(x => typeof x === 'string' && x && x !== p.id))]
@@ -1362,6 +1365,7 @@ function profileOf(player) {
     coins: player.coins, diamonds: player.diamonds,
     skinsOwned: player.skinsOwned.slice(),
     equippedSkin: player.equippedSkin,
+    masterSkinUnlocked: player.skinsOwned.includes('mestre'),
     friendCode: player.id,
     online: onlineCount(),
     missions: missionsView(player),
@@ -1483,6 +1487,8 @@ function applyRankedMatch(matchId) {
     const after = Math.max(0, before + nominal); // piso 0, sem teto
     const delta = after - before; // delta real (auditoria soma = pontos)
     p.points = after;
+    if (after >= 2020 && !p.skinsOwned.includes('mestre'))
+      p.skinsOwned.push('mestre');
     if (after !== before) p.pointsReachedAt = at;
     const s = p.stats;
     if (result === 'win') { s.w++; s.streak = s.streak > 0 ? s.streak + 1 : 1; }
@@ -2266,6 +2272,9 @@ function handleRankMessage(client, msg) {
       const cost = SKIN_CATALOG[skin];
       if (!cost)
         return rankError(client, 'skin_unknown', 'Skin desconhecida.');
+      if (cost.master)
+        return rankError(client, 'skin_master_only',
+          'Essa skin é exclusiva de quem alcança Mestre (2.020 pts).');
       if (player.skinsOwned.includes(skin))
         return rankError(client, 'skin_owned', 'Você já tem essa skin.');
       if (cost.coins && player.coins < cost.coins)
