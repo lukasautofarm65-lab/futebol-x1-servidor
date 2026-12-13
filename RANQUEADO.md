@@ -1,0 +1,170 @@
+# X1 ARENA — Sistema Ranqueado (v2.02)
+
+Documento técnico do modo ranqueado implementado sobre o jogo
+existente, sem reconstruir gameplay nem alterar física.
+
+## Regras oficiais (obrigatórias, não configuráveis)
+
+| Patente  | Pontos        |
+|----------|---------------|
+| Bronze   | 0 – 119       |
+| Prata    | 120 – 419     |
+| Ouro     | 420 – 1.019   |
+| Diamante | 1.020 – 2.019 |
+| Mestre   | 2.020 ou mais |
+
+- Vitória validada: **+30**. Derrota validada: **−30** (piso 0).
+  Empate validado: **0**. Sem teto de pontos.
+- Promoção/rebaixamento automáticos; pontos preservados entre
+  patentes. Progressão permanente: sem temporadas, sem reset,
+  sem decaimento por inatividade, sem partidas de posicionamento.
+- Só resultados ranqueados validados pelo servidor alteram
+  pontos. Casual (salas públicas/privadas, convite) e offline
+  contra bot nunca alteram. Pontos locais antigos não foram
+  importados: todos começam em 0 no servidor.
+- Partida: 3 minutos; mais gols vence; empate no fim → gol de
+  ouro (primeiro gol vence). Saída de bola: sorteio de quem
+  começa, adversário não invade o meio-campo da saída nem o
+  círculo central durante a proteção, 5 s para o primeiro toque
+  (libera no toque/chute de quem sai ou no timeout). Após gol,
+  sai quem sofreu o gol, com a mesma proteção.
+
+## Arquitetura
+
+- **Servidor autoritativo** (`server.js`, zero dependências):
+  já simulava a partida a 60 Hz; a camada ranqueada só
+  identifica a partida, recebe o resultado oficial dele e
+  processa pontos. O cliente nunca envia pontos/placar.
+- **Conta**: ID interno permanente emitido pelo servidor +
+  token secreto (servidor guarda só o hash SHA-256) + código
+  de recuperação (só hash no servidor; texto exibido no perfil
+  do aparelho que criou/restaurou a conta). Sem senha, sem
+  e-mail: coleta mínima (nome público + dados competitivos).
+- **Persistência**: `ranked-data.json` ao lado do servidor
+  (env `RANKED_DATA_FILE`), escrita atômica (tmp + rename),
+  backup rotativo `.bak1`–`.bak3`, recuperação de partida
+  `pending` no boot sem duplicar (idempotência por `matchId`).
+  Camada isolada em funções load/save para migrar para banco.
+- **Matchmaking**: fila no servidor, proximidade de pontos com
+  faixa expansível (120 + 90 a cada 10 s, teto 1.200; após
+  90 s qualquer adversário), estados claros na UI,
+  cancelamento seguro, sem fila dupla/self-match/duplicada.
+- **Validação**: resultado processado 1x por `matchId`, com
+  placar e eventos de gol do servidor; inconclusivo não
+  distribui pontos. Abandono confirmado (saída voluntária ou
+  graça de reconexão de 30 s expirada) = −30/+30; queda dentro
+  da graça reconecta na mesma partida sem duplicar nada.
+  Falha do servidor não inventa vencedor.
+- **Auditoria**: toda alteração de pontos gera registro
+  permanente (jogador, partida, antes/depois, variação,
+  motivo, data/hora, origem). Verificação de integridade
+  automática (pontos = soma da auditoria, patente confere,
+  estatísticas = histórico) no boot e após cada resultado;
+  divergência gera flag, nunca correção silenciosa.
+- **Anti-abuso**: rate-limit das mensagens competitivas,
+  detecção de farming (mesmo par repetido com padrão suspeito
+  gera flag de evidência, sem punição automática), denúncias
+  registradas no servidor com limite diário. Suspeita ≠
+  infração confirmada.
+- **Ranking mundial**: pontos desc; desempate: vitórias,
+  aproveitamento, menos derrotas, quem alcançou a pontuação
+  primeiro. Paginação, busca por nome, posição própria.
+- **Conquistas** automáticas no servidor (vitórias, patentes,
+  sequências, recordes) com data. Recompensas só cosméticas;
+  pontos/patentes não são compráveis nem transferíveis, e a
+  economia (moedas/diamantes) é separada do ranking.
+
+## Protocolo (WebSocket JSON, além do existente)
+
+Cliente → servidor: `rank_auth`, `rank_name`, `rank_queue`
+(join/leave), `rank_profile`, `rank_leaderboard`,
+`rank_report`.
+Servidor → cliente: `rank_auth_ok`, `rank_error`,
+`rank_profile`, `rank_queue_state`, `matched` (com
+`ranked/matchId/opponentRankName/koSide`), `state` (com
+`ko`), `goal` (com `koSide`), `ranked_result`,
+`rank_leaderboard`, `rank_report_ok`.
+
+## Login com Google (OAuth 2.0)
+
+- Schema já prevê `googleSub` único + e-mail verificado +
+  vínculo com a conta atual (token/código de recuperação).
+  Google já vinculado a outro jogador = conflito recusado,
+  sem mesclar contas. Primeiro login Google cadastra
+  automaticamente; logins seguintes reconhecem a mesma conta
+  em qualquer aparelho, preservando patente/pontos/histórico/
+  estatísticas/conquistas.
+- Validação do ID token **no backend**: assinatura RS256 via
+  JWKS do Google, `iss`, `aud`, `exp`; identidade pelo `sub`,
+  nunca só pelo e-mail ou pelo cliente. Escopos básicos
+  (`openid email profile`), nunca senha do Gmail no jogo,
+  nenhum segredo no cliente. Sessão do jogo com expiração,
+  rotação no logout e rate-limit nas tentativas.
+- Rota sem APK novo (o jogo é WebView e o Google bloqueia
+  OAuth em WebView embutida): botão abre o navegador do
+  sistema em `/auth/google/start` no servidor → Google →
+  `/auth/google/callback` valida e mostra código de uso único
+  (10 min) para digitar no jogo, que troca o código pela
+  sessão. SDK nativo de Google Sign-In exigiria casca/APK
+  novo e fica como evolução opcional; o backend já aceita
+  ID token direto (`rank_google`) para esse futuro.
+- **Credencial não pode ser inventada.** Em 2026-12-13 o
+  Lucas autorizou os Termos do Google Cloud e iniciou a
+  criação do projeto "X1 Arena" + consentimento + credencial
+  Web na conta dele. Redirect autorizado definido:
+  `https://futebol-x1-servidor-55cd03-meu-projeto-c060.guaracloud.com/auth/google/callback`
+  (o servidor implementa exatamente `/auth/google/callback` e
+  monta o `redirect_uri` da origem pública, respeitando
+  proxy/`PUBLIC_ORIGIN`).
+- **Como o Lucas ativa (sem expor o secret):** no painel da
+  Guara, abrir o serviço `futebol-x1-servidor` →
+  configurações/variáveis de ambiente → adicionar
+  `GOOGLE_CLIENT_ID` (ID público da credencial Web) e
+  `GOOGLE_CLIENT_SECRET` (segredo da credencial, colado só
+  ali, nunca no chat nem no jogo) → salvar e redeployar. Sem
+  as variáveis, o servidor responde `googleEnabled:false` e a
+  UI não finge login. Atenção: o domínio atual da Guara é de
+  teste grátis (temporário) — ao migrar para domínio
+  definitivo, atualizar o redirect autorizado no Google
+  Cloud e a origem pública do servidor.
+
+## Limites honestos — dependem de infraestrutura
+
+Estes itens **não foram simulados**; faltam porque dependem de
+hospedagem definitiva, banco de dados e autenticação
+administrativa, que o projeto ainda não tem:
+
+1. **Permanência garantida dos dados.** A Guara é teste grátis
+   até ~2026-12-16 e o filesystem pode não persistir entre
+   redeploys. Hoje os dados vivem em arquivo JSON com backup
+   rotativo local. Garantia real exige hospedagem definitiva +
+   banco (a camada load/save já está isolada para migrar sem
+   tocar nas regras) + backup externo testado.
+2. **Painel administrativo completo** (consultar/editar com
+   permissões, filas, denúncias, recursos): exige autenticação
+   administrativa segura. Hoje: denúncias e flags ficam
+   registradas no arquivo de dados e a integridade é
+   verificada automaticamente; `/health` expõe contadores.
+3. **Punições e apelações** (advertência → banimento, central
+   de recursos): dependem do painel/autenticação acima e de
+   processo de análise. Hoje: evidências registradas, nenhuma
+   punição automática.
+4. **Ranking de amigos / sistema social** (amigos, convites,
+   bloqueio): não existe sistema social real no jogo ainda
+   (botão AMIGOS é informativo). Partidas por convite seguem
+   casuais e não distribuem pontos, conforme a regra.
+5. **Monitoramento de infraestrutura** (CPU, memória, alertas,
+   regiões): depende da hospedagem definitiva. Hoje: logs do
+   servidor + `/health` com salas/partidas/fila/integridade.
+6. **Recuperação de conta sem o código**: sem e-mail/telefone
+   coletados (coleta mínima/LGPD), quem perde aparelho + código
+   perde a conta. Coletar contato exige política de
+   privacidade e fluxo de verificação.
+
+## Privacidade (LGPD)
+
+Coleta mínima: nome público escolhido pelo jogador e dados
+competitivos gerados pelo jogo. Nenhum dado privado aparece no
+ranking (só nome, patente/emblema, pontos, vitórias). Tokens e
+código de recuperação nunca são guardados em texto puro no
+servidor nem expostos a outros jogadores.

@@ -57,6 +57,13 @@
 //     o cliente reaplica os inputs > ack sobre a posicao oficial)
 //   servidor -> {t:"goal", scorer:0|1, score:[a,b]}
 //   servidor -> {t:"opponent_left"} | {t:"room_closed", message}
+// v2.02 RANQUEADO + GOOGLE (camada competitiva isolada, sem tocar
+// fisica/salas/reconexao): contas com token/recovery (hash), fila
+// por proximidade, 5 patentes, +30/-30/0, abandono, historico/
+// ranking/conquistas/auditoria, barreira de saida de bola online
+// (igual ao offline) e login Google (sub validado via JWKS;
+// navegador do sistema + codigo de uso unico, sem segredo no
+// cliente). Protocolo rank_* detalhado no bloco v2.02 abaixo.
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -273,6 +280,14 @@ class Match {
     this.tick = 0; this.squeezeT = 0;
     this.lastKickAt = 0; this.lastKickSide = -1; // v1.98: ultimo disparo (disputa)
     this.dead = false;
+    // v2.02 SAIDA DE BOLA online (regra de partida, casual e
+    // ranqueada): sorteio inicial, barreira de 5s p/ o adversario
+    // (clampKickoff), libera no 1o toque/chute de quem sai.
+    this.koSide = crypto.randomInt(2);
+    this.koActive = true;
+    this.koUntil = Date.now() + 5000;
+    this.goalEvents = []; // p/ registro da partida ranqueada
+    this.endReason = null;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
     this._last = Date.now(); this._acc = 0; this._lastSnap = 0;
@@ -296,7 +311,7 @@ class Match {
       }
     }, 8);
   }
-  resetPositions() {
+  resetPositions(nextKoSide) {
     const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
     const keep = this.players.map(p => ({ kp: p.kickPresses, pp: p.passPresses,
       kc: p.kickClaimId, pc: p.passClaimId, input: p.input,
@@ -310,6 +325,33 @@ class Match {
       p.input = keep[i].input; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
     this.lastKickAt = 0; this.lastKickSide = -1; // saida de bola: nova disputa
+    // v2.02: quem sofreu o gol sai com a bola; barreira reativa 5s
+    if (nextKoSide === 0 || nextKoSide === 1) this.koSide = nextKoSide;
+    this.koActive = true;
+    this.koUntil = Date.now() + 5000;
+  }
+  // v2.02 BARREIRA DE SAIDA (espelha o clampPlayerBounds offline):
+  // adversario nao entra no meio-campo da saida nem no circulo
+  // central r=84 ate o 1o toque/chute de quem sai ou 5s. Nao muda
+  // nenhuma constante de fisica; so limita posicao do adversario.
+  clampKickoff(p, side) {
+    if (!this.koActive || side === this.koSide) return;
+    if (Date.now() > this.koUntil) { this.koActive = false; return; }
+    if (this.koSide === 0) {
+      if (p.x < W / 2 + PLAYER_R) { p.x = W / 2 + PLAYER_R; if (p.vx < 0) p.vx = 0; }
+    } else {
+      if (p.x > W / 2 - PLAYER_R) { p.x = W / 2 - PLAYER_R; if (p.vx > 0) p.vx = 0; }
+    }
+    const dx = p.x - W / 2, dy = p.y - H / 2;
+    const d = Math.hypot(dx, dy);
+    if (d < 84) {
+      let nx, ny;
+      if (d < 0.001) { nx = this.koSide === 0 ? 1 : -1; ny = 0; }
+      else { nx = dx / d; ny = dy / d; }
+      p.x = W / 2 + nx * 84; p.y = H / 2 + ny * 84;
+      const vn = p.vx * nx + p.vy * ny;
+      if (vn < 0) { p.vx -= vn * nx; p.vy -= vn * ny; }
+    }
   }
   // v1.98 DISPUTA SIMULTANEA: dois claims validos do mesmo
   // instante disparavam os dois e o ultimo a chegar vencia (a
@@ -325,6 +367,7 @@ class Match {
   endMatch(reason) {
     if (this.ended) return;
     this.ended = true;
+    this.endReason = reason; // v2.02: resultado ranqueado usa o motivo
     this.broadcast({ t: 'match_end', score: this.score, reason,
                      goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
     this.broadcastState();
@@ -469,6 +512,7 @@ class Match {
         else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
           p.kickResolved = p.kickPresses; p.kickClaimId = p.kickPresses; }
         firedThisTick = true; this.noteKick(i, nowMs); // v1.98 disputa
+        if (i === this.koSide) this.koActive = false; // v2.02: 1o chute da saida libera
         this.broadcastKick(i, Math.round(eff)); // v1.73: aviso imediato aos dois
       }
     }
@@ -512,8 +556,10 @@ class Match {
     const h = dt / 4;
     let goalScorer = -1;
     for (let sub = 0; sub < 4; sub++) {
-      for (const p of this.players) {
+      for (let pi = 0; pi < 2; pi++) {
+        const p = this.players[pi];
         p.x += p.vx * h; p.y += p.vy * h; clampPlayer(p);
+        this.clampKickoff(p, pi); // v2.02 barreira de saida
       }
       const prevX = b.x;
       b.x += b.vx * h; b.y += b.vy * h;
@@ -527,12 +573,14 @@ class Match {
       const scorer = this.ballWalls(prevX, gy0, gy1);
       if (scorer >= 0) { goalScorer = scorer; break; }
       this.collidePair();
-      for (const p of this.players) this.collideBall(p);
+      for (let pi = 0; pi < 2; pi++) this.collideBall(this.players[pi], pi);
       this.clampBallInside(gy0, gy1);
       for (let k = 0; k < 4; k++) {
         this.separatePair();
         for (const p of this.players) this.separateBallShared(p);
         this.clampBallInside(gy0, gy1);
+        this.clampKickoff(this.players[0], 0); // v2.02
+        this.clampKickoff(this.players[1], 1);
       }
     }
     // gol: MESMO limiar do offline — 100% da bola alem da linha
@@ -544,10 +592,13 @@ class Match {
     if (goalScorer >= 0) {
       const scorer = goalScorer;
       this.score[scorer]++;
-      this.broadcast({ t: 'goal', scorer, score: this.score,
+      this.goalEvents.push({ scorer, score: this.score.slice(),
+                             tick: this.tick, at: Date.now() }); // v2.02
+      const nextKoSide = 1 - scorer; // quem sofreu o gol sai
+      this.broadcast({ t: 'goal', scorer, score: this.score, koSide: nextKoSide,
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
       if (this.goldenGoal) { this.endMatch('golden_goal'); return; }
-      this.resetPositions();
+      this.resetPositions(nextKoSide);
       this.squeezeT = 0;
       this.broadcastState(); // v1.73: meio de campo na hora, sem esperar o snapshot
       this._lastSnap = Date.now();
@@ -557,12 +608,21 @@ class Match {
     // palavra e dos corpos. Antes era so resolveBodies(false),
     // que podia empurrar um jogador p/ dentro da bola e o
     // estado enviado penetrava jogador x bola.
+    // v2.02: bola saiu do centro = saida em jogo, barreira cai
+    // (o toque/chute de quem sai ja desativa antes; isto cobre
+    // qualquer outro contato que ponha a bola em movimento)
+    if (this.koActive && Math.hypot(b.x - W / 2, b.y - H / 2) > 2)
+      this.koActive = false;
     for (let k = 0; k < 4; k++) {
       this.separatePair();
       for (const p of this.players) this.separateBallShared(p);
       this.clampBallInside(gy0, gy1);
+      this.clampKickoff(this.players[0], 0); // v2.02
+      this.clampKickoff(this.players[1], 1);
     }
     this.separatePair();
+    this.clampKickoff(this.players[0], 0); // ultima palavra: barreira
+    this.clampKickoff(this.players[1], 1);
   }
   separatePair() { // igual ao separatePair do cliente/offline
     // v1.98: iterativo (ate 12x) com clamp a cada iteracao,
@@ -583,6 +643,7 @@ class Match {
       a.x -= dx * push; a.y -= dy * push;
       c.x += dx * push; c.y += dy * push;
       clampPlayer(a); clampPlayer(c);
+      this.clampKickoff(a, 0); this.clampKickoff(c, 1); // v2.02
     }
   }
   collidePair() { // igual ao collidePair do cliente/offline:
@@ -714,12 +775,18 @@ class Match {
       p.kickClaimId = id; p.kickResolved = id;
       p.kickPresses = Math.max(p.kickPresses, id); }
     this.noteKick(side, Date.now()); // v1.98 disputa simultanea
+    if (side === this.koSide) this.koActive = false; // v2.02
     this.broadcastKick(side, Math.round(eff));
   }
   broadcastState() {
     const b = this.ball;
+    const koNow = Date.now(); // v2.02: estado da saida de bola
+    const koOn = this.koActive && koNow < this.koUntil;
+    if (this.koActive && !koOn) this.koActive = false;
     this.broadcast({ t: 'state', tick: this.tick, st: Math.round(Date.now() - this._acc), // v1.74: instante do estado (fronteira do tick)
       timeLeft: +this.timeLeft.toFixed(2), goldenGoal: this.goldenGoal,
+      ko: { side: this.koSide, active: koOn,
+            leftMs: koOn ? Math.max(0, this.koUntil - koNow) : 0 },
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
       players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
                                          vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
@@ -818,6 +885,7 @@ class Match {
     b.x += dx * overlap * (invB / tot); b.y += dy * overlap * (invB / tot);
     p.x -= dx * overlap * (invP / tot); p.y -= dy * overlap * (invP / tot);
     clampPlayer(p);
+    this.clampKickoff(p, this.players.indexOf(p)); // v2.02
     // v1.98: igual ao cliente — a bola separada nao pode ficar
     // fora da linha/rede (antes so os chamadores clampavam, e
     // nem todos: collideBall chamava sem clamp depois)
@@ -849,11 +917,12 @@ class Match {
     p.vx -= dv * tx * (BALL_MASS / PLAYER_MASS) * 0.3;
     p.vy -= dv * ty * (BALL_MASS / PLAYER_MASS) * 0.3;
   }
-  collideBall(p) { // contato classico com massa/momentum (offline)
+  collideBall(p, side) { // contato classico com massa/momentum (offline)
     const b = this.ball;
     let dx = b.x - p.x, dy = b.y - p.y;
     const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
     if (d >= min) return;
+    if (side === this.koSide) this.koActive = false; // v2.02: 1o toque libera
     if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
     else { dx /= d; dy /= d; }
     this.separateBallShared(p);
@@ -881,6 +950,1042 @@ class Match {
     for (const c of this.clients) if (c && !c.gone) wsSendRaw(c.socket, payload, droppable);
   }
   destroy() { this.dead = true; clearInterval(this.timer); }
+}
+
+
+// ---------- X1 ARENA v2.02: sistema ranqueado + login Google ----------
+// Camada competitiva isolada: nao altera fisica/constantes/salas/
+// reconexao. Pontos so mudam por resultado ranqueado validado no
+// servidor (fim de partida ou abandono confirmado); casual, convite
+// e bot nunca alteram. Sem temporada/reset/decay: progresso
+// permanente. Patentes: Bronze 0-119, Prata 120-419, Ouro 420-1019,
+// Diamante 1020-2019, Mestre 2020+. Vitoria +30, derrota -30
+// (piso 0), empate 0, sem teto.
+// Persistencia em JSON (load/save isolados p/ migrar p/ banco
+// depois). AVISO HONESTO: o filesystem da Guara pode nao persistir
+// entre redeploys/reinicios da plataforma — p/ garantia real e
+// preciso banco de dados/hospedagem definitiva (fora deste escopo).
+// Login Google: identidade pelo `sub` validado no backend (RS256
+// via JWKS, iss/aud/exp). GOOGLE_CLIENT_SECRET so existe no
+// servidor; nenhum segredo vai p/ o cliente e nunca se pede senha
+// do Gmail. Sem GOOGLE_CLIENT_ID o recurso fica desligado de
+// verdade (googleEnabled:false / google_not_configured).
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const RANKED_DATA_FILE = process.env.RANKED_DATA_FILE ||
+  path.join(__dirname, 'ranked-data.json');
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const GOOGLE_JWKS_URL = process.env.GOOGLE_JWKS_URL ||
+  'https://www.googleapis.com/oauth2/v3/certs';
+const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL ||
+  'https://oauth2.googleapis.com/token'; // env so p/ mock em teste
+const SESSION_TTL_MS = 180 * 24 * 3600 * 1000; // token de sessao: 180 dias
+const RANKS = [
+  { name: 'Bronze', min: 0 }, { name: 'Prata', min: 120 },
+  { name: 'Ouro', min: 420 }, { name: 'Diamante', min: 1020 },
+  { name: 'Mestre', min: 2020 },
+];
+function rankIdxFor(points) {
+  let idx = 0;
+  for (let i = 0; i < RANKS.length; i++) if (points >= RANKS[i].min) idx = i;
+  return idx;
+}
+const rankNameFor = points => RANKS[rankIdxFor(points)].name;
+const ACHIEVEMENTS = [
+  { id: 'first_win', name: 'Primeira Vitória', desc: 'Vença sua primeira partida ranqueada' },
+  { id: 'wins_10', name: '10 Vitórias', desc: 'Vença 10 partidas ranqueadas' },
+  { id: 'wins_50', name: '50 Vitórias', desc: 'Vença 50 partidas ranqueadas' },
+  { id: 'wins_100', name: '100 Vitórias', desc: 'Vença 100 partidas ranqueadas' },
+  { id: 'rank_prata', name: 'Patente Prata', desc: 'Alcance a patente Prata (120 pontos)' },
+  { id: 'rank_ouro', name: 'Patente Ouro', desc: 'Alcance a patente Ouro (420 pontos)' },
+  { id: 'rank_diamante', name: 'Patente Diamante', desc: 'Alcance a patente Diamante (1.020 pontos)' },
+  { id: 'rank_mestre', name: 'Patente Mestre', desc: 'Alcance a patente Mestre (2.020 pontos)' },
+  { id: 'streak_3', name: 'Sequência de 3', desc: 'Vença 3 partidas ranqueadas seguidas' },
+  { id: 'streak_5', name: 'Sequência de 5', desc: 'Vença 5 partidas ranqueadas seguidas' },
+  { id: 'streak_10', name: 'Sequência de 10', desc: 'Vença 10 partidas ranqueadas seguidas' },
+  { id: 'peak_500', name: '500 Pontos', desc: 'Alcance 500 pontos ranqueados' },
+  { id: 'peak_1000', name: '1.000 Pontos', desc: 'Alcance 1.000 pontos ranqueados' },
+  { id: 'peak_2020', name: '2.020 Pontos', desc: 'Alcance 2.020 pontos ranqueados' },
+];
+function achievementMet(id, p) {
+  const s = p.stats;
+  switch (id) {
+    case 'first_win': return s.w >= 1;
+    case 'wins_10': return s.w >= 10;
+    case 'wins_50': return s.w >= 50;
+    case 'wins_100': return s.w >= 100;
+    case 'rank_prata': return p.points >= 120;
+    case 'rank_ouro': return p.points >= 420;
+    case 'rank_diamante': return p.points >= 1020;
+    case 'rank_mestre': return p.points >= 2020;
+    case 'streak_3': return s.bestStreak >= 3;
+    case 'streak_5': return s.bestStreak >= 5;
+    case 'streak_10': return s.bestStreak >= 10;
+    case 'peak_500': return s.peakPoints >= 500;
+    case 'peak_1000': return s.peakPoints >= 1000;
+    case 'peak_2020': return s.peakPoints >= 2020;
+    default: return false;
+  }
+}
+// Nome do jogo: 2-24 chars, sem controle nem <>.
+function validateRankName(name) {
+  if (typeof name !== 'string') return null;
+  const n = name.trim();
+  if (n.length < 2 || n.length > 24) return null;
+  if (/[<>\u0000-\u001f\u007f]/.test(n)) return null;
+  return n;
+}
+// Nome vindo do perfil Google: sanitiza em vez de recusar.
+function sanitizeGoogleName(name) {
+  const n = String(name || '').replace(/[<>\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 24).trim();
+  return n.length >= 2 ? n : 'Jogador';
+}
+const sha256Hex = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+function secretMatches(secret, hashHex) {
+  if (!secret || !hashHex) return false;
+  const a = Buffer.from(sha256Hex(secret), 'hex');
+  const b = Buffer.from(String(hashHex), 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const newSessionToken = () => crypto.randomBytes(32).toString('base64url');
+function newRecoveryCode() {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 12; i++) {
+    if (i && i % 4 === 0) out += '-';
+    out += chars[crypto.randomInt(chars.length)];
+  }
+  return out;
+}
+function emptyRankedDb() {
+  return { players: {}, matches: {}, audit: [], reports: [], flags: [],
+           pendingNotices: {} };
+}
+function normalizePlayer(p) {
+  p.stats = Object.assign({ w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0,
+    bestStreak: 0, peakPoints: p.points || 0 }, p.stats || {});
+  p.achievements = p.achievements || {};
+  p.history = Array.isArray(p.history) ? p.history : [];
+  p.evolution = Array.isArray(p.evolution) ? p.evolution
+    : [{ at: p.createdAt || Date.now(), points: p.points || 0 }];
+  if (p.googleSub === undefined) p.googleSub = null;
+  if (p.emailVerified === undefined) p.emailVerified = false;
+  if (p.email === undefined) p.email = null;
+  if (!p.tokenIssuedAt) p.tokenIssuedAt = p.createdAt || Date.now();
+  if (!p.pointsReachedAt) p.pointsReachedAt = p.createdAt || Date.now();
+  return p;
+}
+// load/save isolados: trocar por banco depois nao toca o resto.
+function loadRankedDb() {
+  const candidates = [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1',
+    RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'];
+  for (const file of candidates) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      const db = JSON.parse(raw);
+      if (!db || typeof db.players !== 'object' || !db.players) throw new Error('formato');
+      const out = Object.assign(emptyRankedDb(), db);
+      for (const id of Object.keys(out.players)) normalizePlayer(out.players[id]);
+      if (file !== RANKED_DATA_FILE)
+        console.log('ranqueado: arquivo principal ilegivel, recuperado de', file);
+      return out;
+    } catch (e) { /* tenta o proximo backup */ }
+  }
+  return emptyRankedDb();
+}
+let rankedDb = loadRankedDb();
+const googleSubIndex = new Map(); // sub -> playerId (unico)
+function rebuildGoogleIndex() {
+  googleSubIndex.clear();
+  for (const p of Object.values(rankedDb.players))
+    if (p.googleSub) googleSubIndex.set(p.googleSub, p.id);
+}
+rebuildGoogleIndex();
+function saveRankedDb() {
+  try {
+    fs.mkdirSync(path.dirname(RANKED_DATA_FILE), { recursive: true });
+    // backup rotativo .bak1-.bak3 antes de sobrescrever
+    for (const [from, to] of [[RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'],
+                              [RANKED_DATA_FILE + '.bak1', RANKED_DATA_FILE + '.bak2'],
+                              [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1']]) {
+      try { fs.copyFileSync(from, to); } catch (e) { /* ainda nao existe */ }
+    }
+    const tmp = RANKED_DATA_FILE + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(rankedDb));
+    fs.renameSync(tmp, RANKED_DATA_FILE); // escrita atomica
+  } catch (e) { console.error('ranqueado: falha ao salvar', e.message); }
+}
+function createAccount(name, google) {
+  let id;
+  do { id = 'p_' + crypto.randomBytes(9).toString('base64url'); }
+  while (rankedDb.players[id]);
+  const token = newSessionToken(), recoveryCode = newRecoveryCode();
+  const now = Date.now();
+  const player = normalizePlayer({
+    id, name, points: 0, pointsReachedAt: now, createdAt: now,
+    tokenHash: sha256Hex(token), tokenIssuedAt: now,
+    recoveryHash: sha256Hex(recoveryCode),
+    googleSub: google ? google.sub : null,
+    emailVerified: !!(google && google.emailVerified),
+    email: google && google.emailVerified ? google.email : null,
+    stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
+    achievements: {}, history: [], evolution: [{ at: now, points: 0 }],
+  });
+  rankedDb.players[id] = player;
+  if (player.googleSub) googleSubIndex.set(player.googleSub, id);
+  saveRankedDb();
+  return { player, token, recoveryCode };
+}
+function rotateSessionToken(player) {
+  const token = newSessionToken();
+  player.tokenHash = sha256Hex(token);
+  player.tokenIssuedAt = Date.now();
+  return token;
+}
+// Ranking mundial: pontos, vitorias, aproveitamento, menos
+// derrotas, quem alcancou os pontos antes.
+function sortedPlayers() {
+  return Object.values(rankedDb.players).sort((a, b) => {
+    if (b.points !== a.points) return b.points - a.points;
+    if (b.stats.w !== a.stats.w) return b.stats.w - a.stats.w;
+    const pa = a.stats.w + a.stats.d + a.stats.l;
+    const pb = b.stats.w + b.stats.d + b.stats.l;
+    const ra = pa ? a.stats.w / pa : 0, rb = pb ? b.stats.w / pb : 0;
+    if (rb !== ra) return rb - ra;
+    if (a.stats.l !== b.stats.l) return a.stats.l - b.stats.l;
+    if (a.pointsReachedAt !== b.pointsReachedAt)
+      return a.pointsReachedAt - b.pointsReachedAt;
+    return a.createdAt - b.createdAt;
+  });
+}
+function positionOf(playerId) {
+  const idx = sortedPlayers().findIndex(p => p.id === playerId);
+  return idx < 0 ? null : idx + 1;
+}
+function profileOf(player) {
+  const idx = rankIdxFor(player.points);
+  const next = RANKS[idx + 1] || null;
+  const s = player.stats;
+  const played = s.w + s.d + s.l;
+  return {
+    id: player.id, name: player.name, points: player.points,
+    rankIdx: idx, rankName: RANKS[idx].name,
+    nextRankName: next ? next.name : null, nextAt: next ? next.min : null,
+    position: positionOf(player.id),
+    stats: { w: s.w, d: s.d, l: s.l, played, gf: s.gf, ga: s.ga,
+      winRate: played ? +(s.w / played).toFixed(4) : 0,
+      streak: s.streak, bestStreak: s.bestStreak,
+      peakPoints: s.peakPoints, peakRankName: rankNameFor(s.peakPoints) },
+    achievements: ACHIEVEMENTS.map(a => ({ id: a.id, name: a.name, desc: a.desc,
+      unlockedAt: player.achievements[a.id] || null })),
+    history: player.history.slice().reverse(),
+    evolution: player.evolution,
+    createdAt: player.createdAt,
+    googleLinked: !!player.googleSub,
+    emailVerified: !!player.emailVerified,
+    email: player.emailVerified ? player.email : null, // so o dono ve
+  };
+}
+let lastIntegrity = { ok: true, issues: [], at: 0 };
+let lastIntegritySignature = '';
+function verifyIntegrity() {
+  const issues = [];
+  const auditSum = {};
+  for (const a of rankedDb.audit)
+    auditSum[a.playerId] = (auditSum[a.playerId] || 0) + a.delta;
+  for (const p of Object.values(rankedDb.players)) {
+    if (!Number.isInteger(p.points) || p.points < 0)
+      issues.push(p.id + ': pontos invalidos ' + p.points);
+    if ((auditSum[p.id] || 0) !== p.points)
+      issues.push(p.id + ': pontos ' + p.points + ' != soma da auditoria ' + (auditSum[p.id] || 0));
+    const s = p.stats;
+    const hw = p.history.filter(h => h.result === 'win').length;
+    const hd = p.history.filter(h => h.result === 'draw').length;
+    const hl = p.history.filter(h => h.result === 'loss').length;
+    if (s.w !== hw || s.d !== hd || s.l !== hl)
+      issues.push(p.id + ': stats ' + s.w + '/' + s.d + '/' + s.l +
+        ' != historico ' + hw + '/' + hd + '/' + hl);
+    const gf = p.history.reduce((t, h) => t + h.score[0], 0);
+    const ga = p.history.reduce((t, h) => t + h.score[1], 0);
+    if (s.gf !== gf || s.ga !== ga)
+      issues.push(p.id + ': gols ' + s.gf + '/' + s.ga + ' != historico ' + gf + '/' + ga);
+    if (s.peakPoints < p.points)
+      issues.push(p.id + ': pico menor que os pontos atuais');
+    for (const aid of Object.keys(p.achievements))
+      if (!ACHIEVEMENTS.some(a => a.id === aid))
+        issues.push(p.id + ': conquista desconhecida ' + aid);
+  }
+  const subs = {};
+  for (const p of Object.values(rankedDb.players)) if (p.googleSub) {
+    if (subs[p.googleSub]) issues.push('googleSub duplicado: ' + p.googleSub);
+    subs[p.googleSub] = p.id;
+  }
+  lastIntegrity = { ok: issues.length === 0, issues, at: Date.now() };
+  if (issues.length) {
+    // divergencia so registra flag/log — nunca corrige em silencio
+    console.error('ranqueado: integridade com divergencias:', issues.join(' | '));
+    const sig = issues.join('|');
+    if (sig !== lastIntegritySignature) {
+      lastIntegritySignature = sig;
+      rankedDb.flags.push({ type: 'integrity', issues, at: Date.now() });
+    }
+  } else lastIntegritySignature = '';
+  return lastIntegrity;
+}
+function findClientByAccount(accountId) {
+  for (const c of clients)
+    if (c.accountId === accountId && !c.gone) return c;
+  return null;
+}
+function checkAntiFarm(ids, at) {
+  const pair = Object.values(rankedDb.matches)
+    .filter(m => m.status === 'applied' &&
+      ((m.ids[0] === ids[0] && m.ids[1] === ids[1]) ||
+       (m.ids[0] === ids[1] && m.ids[1] === ids[0])))
+    .sort((a, b) => a.at - b.at);
+  const lastHour = pair.filter(m => at - m.at <= 3600 * 1000).length;
+  let streakSide = -1, streakCount = 0;
+  for (let i = pair.length - 1; i >= 0 && pair.length - i <= 10; i--) {
+    const m = pair[i];
+    const winner = m.abandonSide != null ? m.ids[1 - m.abandonSide]
+      : m.score[0] === m.score[1] ? null : m.ids[m.score[0] > m.score[1] ? 0 : 1];
+    if (!winner) break;
+    if (streakSide === -1) { streakSide = winner; streakCount = 1; }
+    else if (winner === streakSide) streakCount++;
+    else break;
+  }
+  if (lastHour < 6 && streakCount < 8) return;
+  const recent = rankedDb.flags.some(f => f.type === 'farm_suspect' &&
+    at - f.at <= 3600 * 1000 && f.ids &&
+    ((f.ids[0] === ids[0] && f.ids[1] === ids[1]) ||
+     (f.ids[0] === ids[1] && f.ids[1] === ids[0])));
+  if (recent) return; // sem punicao automatica: so sinaliza p/ revisao
+  rankedDb.flags.push({ type: 'farm_suspect', ids: ids.slice(),
+    evidence: { matchesLastHour: lastHour, pairWinStreak: streakCount,
+                streakWinnerId: streakSide === -1 ? null : streakSide },
+    at });
+  console.log('ranqueado: possivel farm sinalizado', ids.join(' x '),
+    'hora=' + lastHour, 'seq=' + streakCount);
+}
+// Aplica um resultado ja gravado como pending. Idempotente:
+// reprocessar o mesmo matchId e no-op.
+function applyRankedMatch(matchId) {
+  const rec = rankedDb.matches[matchId];
+  if (!rec || rec.status === 'applied') return false;
+  const players = rec.ids.map(id => rankedDb.players[id]);
+  if (!players[0] || !players[1]) {
+    console.error('ranqueado: partida pending sem jogador', matchId);
+    return false;
+  }
+  const at = rec.at || Date.now();
+  const winnerSide = rec.abandonSide != null ? 1 - rec.abandonSide
+    : rec.score[0] === rec.score[1] ? -1 : (rec.score[0] > rec.score[1] ? 0 : 1);
+  const results = [];
+  for (let i = 0; i < 2; i++) {
+    const p = players[i], opp = players[1 - i];
+    const result = winnerSide === -1 ? 'draw' : winnerSide === i ? 'win' : 'loss';
+    const before = p.points;
+    const nominal = result === 'win' ? 30 : result === 'loss' ? -30 : 0;
+    const after = Math.max(0, before + nominal); // piso 0, sem teto
+    const delta = after - before; // delta real (auditoria soma = pontos)
+    p.points = after;
+    if (after !== before) p.pointsReachedAt = at;
+    const s = p.stats;
+    if (result === 'win') { s.w++; s.streak = s.streak > 0 ? s.streak + 1 : 1; }
+    else if (result === 'loss') { s.l++; s.streak = s.streak < 0 ? s.streak - 1 : -1; }
+    else { s.d++; s.streak = 0; }
+    s.bestStreak = Math.max(s.bestStreak, s.streak);
+    s.gf += rec.score[i]; s.ga += rec.score[1 - i];
+    s.peakPoints = Math.max(s.peakPoints, after);
+    p.history.push({ matchId, oppId: opp.id,
+      oppName: (rec.namesAtStart && rec.namesAtStart[1 - i]) || opp.name,
+      oppRankName: (rec.ranksAtStart && rec.ranksAtStart[1 - i]) || rankNameFor(opp.points),
+      score: [rec.score[i], rec.score[1 - i]], result, at,
+      before, delta, after, reason: rec.reason });
+    p.evolution.push({ at, points: after });
+    rankedDb.audit.push({ playerId: p.id, matchId, before, after, delta,
+      reason: rec.reason, at,
+      origin: rec.reason === 'abandon' ? 'abandon' : 'match' });
+    const unlocked = [];
+    for (const a of ACHIEVEMENTS) {
+      if (!p.achievements[a.id] && achievementMet(a.id, p)) {
+        p.achievements[a.id] = at;
+        unlocked.push(a.name);
+      }
+    }
+    results.push({ player: p, result, before, after, delta, unlocked,
+      rankBefore: rankNameFor(before), rankAfter: rankNameFor(after),
+      promoted: rankIdxFor(after) > rankIdxFor(before),
+      demoted: rankIdxFor(after) < rankIdxFor(before),
+      oppName: (rec.namesAtStart && rec.namesAtStart[1 - i]) || opp.name });
+  }
+  rec.status = 'applied';
+  rec.appliedAt = Date.now();
+  checkAntiFarm(rec.ids, at);
+  verifyIntegrity();
+  for (let i = 0; i < 2; i++) {
+    const r = results[i];
+    const notice = { t: 'ranked_result', matchId, result: r.result,
+      score: [rec.score[i], rec.score[1 - i]], delta: r.delta,
+      before: r.before, after: r.after, rankBefore: r.rankBefore,
+      rankAfter: r.rankAfter, promoted: r.promoted, demoted: r.demoted,
+      achievements: r.unlocked, position: positionOf(r.player.id),
+      reason: rec.reason, oppName: r.oppName };
+    const client = findClientByAccount(r.player.id);
+    if (client) wsSend(client.socket, notice);
+    else { // offline: entrega no proximo rank_auth
+      if (!rankedDb.pendingNotices[r.player.id])
+        rankedDb.pendingNotices[r.player.id] = [];
+      rankedDb.pendingNotices[r.player.id].push(notice);
+    }
+  }
+  saveRankedDb();
+  return true;
+}
+// Fim/abandono confirmado: grava pending + save, aplica, save.
+function finalizeRankedMatch(room, score, reason, goalEvents, abandonSide) {
+  if (!room.ranked || room.ranked.processed) return;
+  room.ranked.processed = true;
+  const matchId = room.ranked.matchId;
+  if (!rankedDb.matches[matchId]) {
+    rankedDb.matches[matchId] = { matchId, status: 'pending',
+      ids: room.ranked.ids.slice(), score: score.slice(), reason,
+      at: Date.now(), goalEvents: goalEvents || [],
+      ranksAtStart: room.ranked.ranksAtStart,
+      namesAtStart: room.ranked.namesAtStart,
+      abandonSide: abandonSide == null ? null : abandonSide };
+    saveRankedDb();
+  }
+  applyRankedMatch(matchId);
+}
+// Boot: partida pending (servidor caiu entre gravar e aplicar)
+// e aplicada uma unica vez. Sem fim/abandono confirmado, nada
+// e inventado: partida em andamento na queda nao gera vencedor.
+function recoverPendingRanked() {
+  let n = 0;
+  for (const rec of Object.values(rankedDb.matches))
+    if (rec.status === 'pending' && applyRankedMatch(rec.matchId)) n++;
+  if (n) console.log('ranqueado: partidas pending recuperadas:', n);
+  verifyIntegrity();
+  if (!lastIntegrity.ok) saveRankedDb(); // persiste a flag
+  console.log('ranqueado: jogadores=' + Object.keys(rankedDb.players).length +
+    ' integridade=' + (lastIntegrity.ok ? 'ok' : 'DIVERGENCIA') +
+    ' google=' + (GOOGLE_CLIENT_ID ? 'configurado' : 'desligado'));
+}
+// ---------- Fila / matchmaking ----------
+const rankQueue = new Map(); // accountId -> {accountId, client, joinedAt, lastNotifyAt}
+function queueRangeForWait(waitSec) {
+  return Math.min(1200, 120 + 90 * Math.floor(waitSec / 10));
+}
+function sendQueueState(client, state, message, entry) {
+  const waitSec = entry ? Math.floor((Date.now() - entry.joinedAt) / 1000) : 0;
+  wsSend(client.socket, { t: 'rank_queue_state', state, message,
+    waitSec, range: queueRangeForWait(waitSec) });
+}
+function removeFromQueue(client, notifyCancelled) {
+  if (!client.accountId) return;
+  const entry = rankQueue.get(client.accountId);
+  if (entry && entry.client === client) {
+    rankQueue.delete(client.accountId);
+    if (notifyCancelled)
+      sendQueueState(client, 'cancelled', 'Busca cancelada.', entry);
+  }
+}
+function pairRankedPlayers(entryA, entryB) {
+  rankQueue.delete(entryA.accountId);
+  rankQueue.delete(entryB.accountId);
+  const a = entryA.client, b = entryB.client;
+  const pa = rankedDb.players[entryA.accountId];
+  const pb = rankedDb.players[entryB.accountId];
+  sendQueueState(a, 'found', 'Adversário encontrado!', entryA);
+  sendQueueState(b, 'found', 'Adversário encontrado!', entryB);
+  sendQueueState(a, 'preparing', 'Preparando a partida...', entryA);
+  sendQueueState(b, 'preparing', 'Preparando a partida...', entryB);
+  let matchId;
+  do { matchId = 'm_' + crypto.randomBytes(9).toString('base64url'); }
+  while (rankedDb.matches[matchId]);
+  const room = {
+    id: 'r' + (++roomSeq) + Date.now().toString(36),
+    code: genCode(), visibility: 'ranked', // fora da lista publica
+    name: 'Partida Ranqueada', players: [a, b],
+    match: null, closed: false,
+    createdAt: Date.now(), lastActivity: Date.now(),
+    ranked: { matchId, ids: [pa.id, pb.id], processed: false,
+      ranksAtStart: [rankNameFor(pa.points), rankNameFor(pb.points)],
+      pointsAtStart: [pa.points, pb.points],
+      namesAtStart: [pa.name, pb.name] },
+  };
+  rooms.set(room.id, room);
+  a.room = room; b.room = room;
+  console.log('ranqueada pareada:', pa.name, '(' + pa.points + ') x',
+    pb.name, '(' + pb.points + ')', matchId);
+  startRoomMatch(room); // inicio automatico, matched com ranked:true
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [accountId, entry] of [...rankQueue]) {
+    const c = entry.client;
+    if (c.gone || c.accountId !== accountId || c.room || c.match ||
+        !rankedDb.players[accountId]) {
+      rankQueue.delete(accountId);
+      continue;
+    }
+    if (now - entry.lastNotifyAt >= 5000) { // waitSec/range atualizados
+      entry.lastNotifyAt = now;
+      sendQueueState(c, 'searching', 'Procurando adversário...', entry);
+    }
+  }
+  const entries = [...rankQueue.values()]
+    .sort((x, y) => x.joinedAt - y.joinedAt);
+  const used = new Set();
+  for (const entry of entries) {
+    if (used.has(entry.accountId)) continue;
+    const me = rankedDb.players[entry.accountId];
+    const waitMe = (now - entry.joinedAt) / 1000;
+    let best = null, bestDiff = Infinity;
+    for (const other of entries) {
+      if (other === entry || used.has(other.accountId)) continue;
+      const opp = rankedDb.players[other.accountId];
+      const diff = Math.abs(me.points - opp.points);
+      const waitOther = (now - other.joinedAt) / 1000;
+      const range = Math.max(queueRangeForWait(waitMe),
+                             queueRangeForWait(waitOther));
+      // faixa expande com a espera; apos 90s, qualquer adversario
+      if (diff > range && waitMe < 90 && waitOther < 90) continue;
+      if (diff < bestDiff) { bestDiff = diff; best = other; }
+    }
+    if (best) {
+      used.add(entry.accountId); used.add(best.accountId);
+      pairRankedPlayers(entry, best);
+    }
+  }
+}, 1000).unref();
+// ---------- Google: validacao do ID token (backend) ----------
+let jwksCache = { keys: [], fetchedAt: 0, ttlMs: 3600 * 1000 };
+function fetchJson(url, options) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('https:') ? https : require('http');
+    const req = lib.request(url, options || {}, res => {
+      let data = '';
+      res.on('data', chunk => {
+        data += chunk;
+        if (data.length > 262144) { req.destroy(); reject(new Error('resposta grande')); }
+      });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(data); } catch (e) { /* nao-JSON */ }
+        resolve({ status: res.statusCode, headers: res.headers, json, text: data });
+      });
+    });
+    req.setTimeout(6000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (options && options.body) req.write(options.body);
+    req.end();
+  });
+}
+async function fetchJwks(force) {
+  const now = Date.now();
+  if (!force && jwksCache.keys.length &&
+      now - jwksCache.fetchedAt < jwksCache.ttlMs) return jwksCache.keys;
+  const res = await fetchJson(GOOGLE_JWKS_URL);
+  if (res.status !== 200 || !res.json || !Array.isArray(res.json.keys))
+    throw new Error('JWKS indisponivel');
+  let ttlMs = 3600 * 1000;
+  const cc = String(res.headers['cache-control'] || '');
+  const m = cc.match(/max-age=(\d+)/);
+  if (m) ttlMs = Math.min(24 * 3600, Math.max(60, Number(m[1]))) * 1000;
+  jwksCache = { keys: res.json.keys, fetchedAt: now, ttlMs };
+  return jwksCache.keys;
+}
+const b64urlJson = s => JSON.parse(Buffer.from(s, 'base64url').toString('utf8'));
+// Assinatura RS256 via JWKS (kid), iss, aud, exp, sub obrigatorio.
+// Identidade e o sub — nunca so o e-mail.
+async function verifyGoogleIdToken(idToken) {
+  if (!GOOGLE_CLIENT_ID) throw new Error('google_not_configured');
+  if (typeof idToken !== 'string' || idToken.length > 8192)
+    throw new Error('token invalido');
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('token invalido');
+  const header = b64urlJson(parts[0]);
+  const claims = b64urlJson(parts[1]);
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('alg/kid invalido');
+  let keys = await fetchJwks(false);
+  let jwk = keys.find(k => k.kid === header.kid);
+  if (!jwk) { keys = await fetchJwks(true); jwk = keys.find(k => k.kid === header.kid); }
+  if (!jwk) throw new Error('kid desconhecido');
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(parts[0] + '.' + parts[1]);
+  if (!verifier.verify(key, Buffer.from(parts[2], 'base64url')))
+    throw new Error('assinatura invalida');
+  if (claims.iss !== 'accounts.google.com' &&
+      claims.iss !== 'https://accounts.google.com')
+    throw new Error('iss invalido');
+  if (claims.aud !== GOOGLE_CLIENT_ID) throw new Error('aud invalido');
+  if (!claims.exp || claims.exp * 1000 <= Date.now())
+    throw new Error('token expirado');
+  if (!claims.sub || typeof claims.sub !== 'string')
+    throw new Error('sub ausente');
+  const emailVerified = claims.email_verified === true ||
+    claims.email_verified === 'true';
+  return { sub: claims.sub, name: claims.name || '',
+    email: typeof claims.email === 'string' ? claims.email : null,
+    emailVerified };
+}
+// Resolve conta pelo sub: login sem duplicar, cadastro automatico
+// ou vinculo (com conflito recusado, sem mesclar contas).
+function resolveGoogleAccount(google, linkPlayer) {
+  const existingId = googleSubIndex.get(google.sub);
+  if (linkPlayer) {
+    if (existingId && existingId !== linkPlayer.id)
+      return { error: 'google_conflict',
+        message: 'Esta conta Google já está vinculada a outro jogador. Nada foi mesclado.' };
+    if (linkPlayer.googleSub && linkPlayer.googleSub !== google.sub)
+      return { error: 'google_already_linked',
+        message: 'Sua conta já tem um Google vinculado. Desvincule antes de trocar.' };
+    linkPlayer.googleSub = google.sub;
+    googleSubIndex.set(google.sub, linkPlayer.id);
+    if (google.emailVerified) {
+      linkPlayer.emailVerified = true;
+      linkPlayer.email = google.email;
+    }
+    saveRankedDb();
+    return { player: linkPlayer, linked: true };
+  }
+  if (existingId) {
+    const player = rankedDb.players[existingId];
+    if (google.emailVerified) {
+      player.emailVerified = true;
+      player.email = google.email;
+      saveRankedDb();
+    }
+    return { player, created: false };
+  }
+  const created = createAccount(sanitizeGoogleName(google.name), google);
+  return { player: created.player, created: true,
+           recoveryCode: created.recoveryCode };
+}
+// Codigos temporarios em memoria (hash guardado, uso unico):
+// state do OAuth, link de vinculo e codigo p/ digitar no jogo.
+// Reinicio do servidor invalida fluxos pendentes (10 min) — o
+// jogador so refaz o login; nenhuma conta e afetada.
+const googleStates = new Map();     // state -> {expiresAt, linkAccountId, redirectUri}
+const googleLinkCodes = new Map();  // hash -> {accountId, expiresAt}
+const googleLoginCodes = new Map(); // hash -> {accountId, expiresAt}
+function pruneGoogleMaps() {
+  const now = Date.now();
+  for (const map of [googleStates, googleLinkCodes, googleLoginCodes])
+    for (const [k, v] of map) if (v.expiresAt < now) map.delete(k);
+}
+function newShortCode(len) {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < len; i++) out += chars[crypto.randomInt(chars.length)];
+  return out;
+}
+function serverOrigin(req) {
+  // PUBLIC_ORIGIN (env) manda: o redirect_uri enviado ao Google
+  // tem que ser EXATAMENTE o cadastrado na credencial
+  // (https://<dominio-publico>/auth/google/callback). Sem ela,
+  // usa os headers de proxy da Guara (x-forwarded-proto/host)
+  // p/ nao gerar http:// nem host interno (mismatch no Google).
+  const pub = String(process.env.PUBLIC_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (pub) return pub;
+  const proto = String(req.headers['x-forwarded-proto'] || 'http')
+    .split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost');
+  return proto + '://' + host;
+}
+function googlePage(res, status, title, bodyHtml) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end('<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>X1 ARENA — ' + title + '</title><style>' +
+    'body{margin:0;font-family:Arial,sans-serif;background:#0b1226;color:#fff;' +
+    'display:flex;min-height:100vh;align-items:center;justify-content:center}' +
+    '.card{max-width:420px;margin:16px;padding:28px;border-radius:16px;' +
+    'background:#131c3a;border:1px solid #2b3a6e;text-align:center}' +
+    'h1{margin:0 0 4px;font-size:30px;letter-spacing:1px}' +
+    'h1 .x{color:#c0c8dc}h1 .a{color:#ffb020}' +
+    '.code{font-size:40px;font-weight:bold;letter-spacing:6px;color:#ffb020;' +
+    'background:#0b1226;border:2px dashed #ffb020;border-radius:12px;' +
+    'padding:14px;margin:18px 0;font-family:monospace}' +
+    'p{color:#c0c8dc;line-height:1.5}</style></head><body><div class="card">' +
+    '<h1><span class="x">X1</span> <span class="a">ARENA</span></h1>' +
+    bodyHtml + '</div></body></html>');
+}
+function handleGoogleStart(req, res, url) {
+  if (!GOOGLE_CLIENT_ID)
+    return googlePage(res, 503, 'Login Google',
+      '<p>O login com Google ainda não foi configurado neste servidor.</p>' +
+      '<p>Volte ao jogo e entre com sua conta normalmente.</p>');
+  pruneGoogleMaps();
+  let linkAccountId = null;
+  const link = url.searchParams.get('link');
+  if (link) {
+    const entry = googleLinkCodes.get(sha256Hex(link));
+    if (!entry || entry.expiresAt < Date.now() ||
+        !rankedDb.players[entry.accountId])
+      return googlePage(res, 400, 'Vínculo Google',
+        '<p>Este link de vínculo expirou ou é inválido.</p>' +
+        '<p>Volte ao X1 ARENA e gere um novo link.</p>');
+    linkAccountId = entry.accountId;
+  }
+  const state = crypto.randomBytes(24).toString('base64url');
+  const redirectUri = serverOrigin(req) + '/auth/google/callback';
+  googleStates.set(state, { expiresAt: Date.now() + 10 * 60 * 1000,
+    linkAccountId, linkHash: link ? sha256Hex(link) : null, redirectUri });
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID, redirect_uri: redirectUri,
+    response_type: 'code', scope: 'openid email profile',
+    state, prompt: 'select_account',
+  });
+  res.writeHead(302, { Location:
+    'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString() });
+  res.end();
+}
+async function handleGoogleCallback(req, res, url) {
+  if (!GOOGLE_CLIENT_ID)
+    return googlePage(res, 503, 'Login Google',
+      '<p>O login com Google ainda não foi configurado neste servidor.</p>');
+  pruneGoogleMaps();
+  const state = url.searchParams.get('state') || '';
+  const code = url.searchParams.get('code') || '';
+  const entry = googleStates.get(state);
+  googleStates.delete(state); // state de uso unico
+  if (!entry || entry.expiresAt < Date.now() || !code)
+    return googlePage(res, 400, 'Login Google',
+      '<p>Este link de login expirou ou é inválido.</p>' +
+      '<p>Volte ao X1 ARENA e tente de novo.</p>');
+  let google;
+  try {
+    const body = new URLSearchParams({
+      code, client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET, // so no servidor
+      redirect_uri: entry.redirectUri, grant_type: 'authorization_code',
+    }).toString();
+    const tokenRes = await fetchJson(GOOGLE_TOKEN_URL, { method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded',
+                 'Content-Length': Buffer.byteLength(body) }, body });
+    if (tokenRes.status !== 200 || !tokenRes.json || !tokenRes.json.id_token)
+      throw new Error('troca de codigo falhou');
+    google = await verifyGoogleIdToken(tokenRes.json.id_token);
+  } catch (e) {
+    console.error('google callback:', e.message);
+    return googlePage(res, 502, 'Login Google',
+      '<p>Não foi possível confirmar seu login com o Google agora.</p>' +
+      '<p>Volte ao X1 ARENA e tente de novo em instantes.</p>');
+  }
+  const linkPlayer = entry.linkAccountId
+    ? rankedDb.players[entry.linkAccountId] : null;
+  if (entry.linkAccountId && !linkPlayer)
+    return googlePage(res, 400, 'Vínculo Google',
+      '<p>A conta do jogo deste vínculo não existe mais.</p>');
+  const resolved = resolveGoogleAccount(google, linkPlayer);
+  if (resolved.error)
+    return googlePage(res, 409, 'Vínculo Google',
+      '<p>' + resolved.message + '</p><p>Volte ao X1 ARENA.</p>');
+  if (entry.linkHash) googleLinkCodes.delete(entry.linkHash);
+  const loginCode = newShortCode(8);
+  googleLoginCodes.set(sha256Hex(loginCode),
+    { accountId: resolved.player.id, expiresAt: Date.now() + 10 * 60 * 1000 });
+  const shown = loginCode.slice(0, 4) + '-' + loginCode.slice(4);
+  return googlePage(res, 200, 'Login confirmado',
+    '<p>Login confirmado, <b>' + resolved.player.name.replace(/[<>&]/g, '') +
+    '</b>!</p><p>Digite este código no X1 ARENA para entrar:</p>' +
+    '<div class="code">' + shown + '</div>' +
+    '<p>Vale por 10 minutos e só pode ser usado uma vez. ' +
+    'Não compartilhe com ninguém.</p>');
+}
+// ---------- Protocolo ranqueado (WebSocket) ----------
+function rankError(client, code, message) {
+  wsSend(client.socket, { t: 'rank_error', code, message });
+}
+function rankRateLimited(client) { // 30/min por conexao (rank_*)
+  const now = Date.now();
+  client.rankTokens = Math.min(30,
+    (client.rankTokens == null ? 30 : client.rankTokens) +
+    (now - (client.rankTokensAt || now)) * 0.0005);
+  client.rankTokensAt = now;
+  if (client.rankTokens < 1) return true;
+  client.rankTokens -= 1;
+  return false;
+}
+function googleRateLimited(client) { // 10/min por conexao (Google/codigo)
+  const now = Date.now();
+  client.googleTries = (client.googleTries || []).filter(t => now - t < 60000);
+  if (client.googleTries.length >= 10) return true;
+  client.googleTries.push(now);
+  return false;
+}
+// Nova conexao assume a conta: a antiga perde o accountId (sem
+// duplicar fila/sessao). Fila e vaga em partida ranqueada passam
+// p/ a conexao nova (reconexao dentro da graca preserva tudo).
+function attachAccount(client, player) {
+  for (const other of clients) {
+    if (other === client || other.accountId !== player.id) continue;
+    other.accountId = null;
+    const entry = rankQueue.get(player.id);
+    if (entry && entry.client === other) entry.client = client;
+    if (other.room && other.room.ranked && other.room.match &&
+        other.room.players[other.side] === other) {
+      const room = other.room, side = other.side;
+      clearTimeout(other.graceTimer);
+      other.room = null; other.match = null;
+      room.players[side] = client;
+      client.room = room; client.side = side; client.match = room.match;
+      room.match.clients[side] = client;
+      client._resumeRankedRoom = room; // matched apos o rank_auth_ok
+    }
+  }
+  // queda de conexao tira o cliente antigo do set `clients`:
+  // a vaga segurada na graca e achada varrendo as salas
+  if (!client._resumeRankedRoom && !client.room) {
+    for (const room of rooms.values()) {
+      if (!room.ranked || !room.match || room.closed) continue;
+      const side = room.ranked.ids.indexOf(player.id);
+      if (side < 0 || room.players[side] === client) continue;
+      const old = room.players[side];
+      if (old) { clearTimeout(old.graceTimer); old.room = null; old.match = null; }
+      room.players[side] = client;
+      client.room = room; client.side = side; client.match = room.match;
+      room.match.clients[side] = client;
+      client._resumeRankedRoom = room;
+      break;
+    }
+  }
+  if (client.accountId && client.accountId !== player.id)
+    removeFromQueue(client, false);
+  client.accountId = player.id;
+  client.name = player.name;
+}
+function sendAuthOk(client, player, extra) {
+  wsSend(client.socket, Object.assign({ t: 'rank_auth_ok',
+    playerId: player.id, googleEnabled: !!GOOGLE_CLIENT_ID,
+    profile: profileOf(player) }, extra || {}));
+  // resultados que chegaram com o jogador offline
+  const notices = rankedDb.pendingNotices[player.id] || [];
+  if (notices.length) {
+    delete rankedDb.pendingNotices[player.id];
+    saveRankedDb();
+    for (const notice of notices) wsSend(client.socket, notice);
+  }
+  if (client._resumeRankedRoom) {
+    const room = client._resumeRankedRoom;
+    client._resumeRankedRoom = null;
+    if (room.match && !room.closed) {
+      const i = client.side, mp = room.match.players[i];
+      const opp = rankedDb.players[room.ranked.ids[1 - i]];
+      wsSend(client.socket, { t: 'matched', side: i,
+        opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
+        roomId: room.id, resumed: true, ranked: true,
+        matchId: room.ranked.matchId, koSide: room.match.koSide,
+        opponentRankName: room.ranked.ranksAtStart[1 - i],
+        opponentPoints: room.ranked.pointsAtStart[1 - i],
+        score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
+        goldenGoal: room.match.goldenGoal, tick: room.match.tick,
+        seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
+        kickPresses: mp.kickPresses, passPresses: mp.passPresses });
+      room.match.broadcastState();
+      sendRoom(room); broadcastRooms();
+    }
+  }
+}
+function handleRankAuth(client, msg) {
+  const existing = msg.playerId ? rankedDb.players[String(msg.playerId)] : null;
+  if (existing && msg.token && secretMatches(msg.token, existing.tokenHash)) {
+    if (Date.now() - existing.tokenIssuedAt > SESSION_TTL_MS)
+      return rankError(client, 'session_expired',
+        'Sua sessão expirou. Entre de novo para continuar.');
+    attachAccount(client, existing);
+    return sendAuthOk(client, existing);
+  }
+  if (existing && msg.recoveryCode &&
+      secretMatches(msg.recoveryCode, existing.recoveryHash)) {
+    // codigo de recuperacao valido: rotaciona token E codigo
+    const token = rotateSessionToken(existing);
+    const recoveryCode = newRecoveryCode();
+    existing.recoveryHash = sha256Hex(recoveryCode);
+    saveRankedDb();
+    attachAccount(client, existing);
+    return sendAuthOk(client, existing, { token, recoveryCode });
+  }
+  // sem credencial valida: conta nova (nome obrigatorio e valido)
+  const name = validateRankName(msg.name);
+  if (!name)
+    return rankError(client, 'invalid_name',
+      'Nome inválido: use de 2 a 24 caracteres, sem < ou >.');
+  const created = createAccount(name, null);
+  attachAccount(client, created.player);
+  return sendAuthOk(client, created.player,
+    { token: created.token, recoveryCode: created.recoveryCode });
+}
+async function handleRankGoogle(client, msg) {
+  if (!GOOGLE_CLIENT_ID)
+    return rankError(client, 'google_not_configured',
+      'O login com Google ainda não foi configurado neste servidor.');
+  if (googleRateLimited(client))
+    return rankError(client, 'google_rate',
+      'Muitas tentativas com Google. Espera um pouco.');
+  let google;
+  try { google = await verifyGoogleIdToken(msg.idToken); }
+  catch (e) {
+    return rankError(client, 'google_invalid_token',
+      'Não foi possível validar seu login com o Google. Tente de novo.');
+  }
+  const linkPlayer = client.accountId
+    ? rankedDb.players[client.accountId] : null;
+  const resolved = resolveGoogleAccount(google, linkPlayer);
+  if (resolved.error) return rankError(client, resolved.error, resolved.message);
+  const token = rotateSessionToken(resolved.player);
+  saveRankedDb();
+  attachAccount(client, resolved.player);
+  const extra = { token };
+  if (resolved.recoveryCode) extra.recoveryCode = resolved.recoveryCode;
+  sendAuthOk(client, resolved.player, extra);
+}
+function handleRankMessage(client, msg) {
+  if (rankRateLimited(client))
+    return rankError(client, 'rate', 'Muitas mensagens. Espera um pouco.');
+  switch (msg.t) {
+    case 'rank_auth': return handleRankAuth(client, msg);
+    case 'rank_google': return handleRankGoogle(client, msg);
+    case 'rank_google_link_start': {
+      if (!GOOGLE_CLIENT_ID)
+        return rankError(client, 'google_not_configured',
+          'O login com Google ainda não foi configurado neste servidor.');
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+      if (googleRateLimited(client))
+        return rankError(client, 'google_rate', 'Muitas tentativas. Espera um pouco.');
+      pruneGoogleMaps();
+      const linkCode = crypto.randomBytes(18).toString('base64url');
+      googleLinkCodes.set(sha256Hex(linkCode),
+        { accountId: client.accountId, expiresAt: Date.now() + 10 * 60 * 1000 });
+      const origin = client.origin || 'http://localhost';
+      return wsSend(client.socket, { t: 'rank_google_link',
+        url: origin + '/auth/google/start?link=' + encodeURIComponent(linkCode) });
+    }
+    case 'rank_google_code': {
+      if (!GOOGLE_CLIENT_ID)
+        return rankError(client, 'google_not_configured',
+          'O login com Google ainda não foi configurado neste servidor.');
+      if (googleRateLimited(client))
+        return rankError(client, 'google_rate', 'Muitas tentativas. Espera um pouco.');
+      pruneGoogleMaps();
+      const code = String(msg.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const entry = googleLoginCodes.get(sha256Hex(code));
+      if (!entry || entry.expiresAt < Date.now() ||
+          !rankedDb.players[entry.accountId])
+        return rankError(client, 'google_code_invalid',
+          'Código inválido, expirado ou já usado. Gere um novo no navegador.');
+      googleLoginCodes.delete(sha256Hex(code)); // uso unico
+      const player = rankedDb.players[entry.accountId];
+      const token = rotateSessionToken(player);
+      saveRankedDb();
+      attachAccount(client, player);
+      return sendAuthOk(client, player, { token });
+    }
+    case 'rank_logout': {
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Você não está conectado.');
+      const player = rankedDb.players[client.accountId];
+      removeFromQueue(client, false);
+      if (player) { rotateSessionToken(player); saveRankedDb(); } // sessoes antigas morrem
+      for (const c of clients) if (c.accountId === client.accountId) c.accountId = null;
+      client.accountId = null;
+      return wsSend(client.socket, { t: 'rank_logged_out' });
+    }
+    case 'rank_name': {
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+      const name = validateRankName(msg.name);
+      if (!name)
+        return rankError(client, 'invalid_name',
+          'Nome inválido: use de 2 a 24 caracteres, sem < ou >.');
+      const player = rankedDb.players[client.accountId];
+      player.name = name;
+      client.name = name;
+      saveRankedDb();
+      return wsSend(client.socket, { t: 'rank_profile', profile: profileOf(player) });
+    }
+    case 'rank_profile': {
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+      return wsSend(client.socket, { t: 'rank_profile',
+        profile: profileOf(rankedDb.players[client.accountId]) });
+    }
+    case 'rank_queue': {
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+      if (msg.action === 'leave') {
+        const entry = rankQueue.get(client.accountId);
+        if (entry && entry.client === client) {
+          rankQueue.delete(client.accountId);
+          sendQueueState(client, 'cancelled', 'Busca cancelada.', entry);
+        } else sendQueueState(client, 'cancelled', 'Busca cancelada.', null);
+        return;
+      }
+      if (msg.action !== 'join')
+        return rankError(client, 'invalid_action', 'Ação de fila inválida.');
+      if (rankQueue.has(client.accountId))
+        return rankError(client, 'already_in_queue', 'Você já está procurando partida.');
+      // sala ranqueada ja encerrada nao bloqueia procurar de novo
+      if (client.room && client.room.ranked && !client.room.match)
+        leaveRoom(client);
+      if (client.match)
+        return rankError(client, 'in_match', 'Você já está numa partida.');
+      if (client.room)
+        return rankError(client, 'in_room', 'Saia da sala atual para procurar partida ranqueada.');
+      const entry = { accountId: client.accountId, client,
+        joinedAt: Date.now(), lastNotifyAt: Date.now() };
+      rankQueue.set(client.accountId, entry);
+      sendQueueState(client, 'searching', 'Procurando adversário...', entry);
+      return;
+    }
+    case 'rank_leaderboard': {
+      const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
+      const limit = Math.min(50, Math.max(1, Math.floor(Number(msg.limit) || 50)));
+      const query = String(msg.query || '').slice(0, 24).toLowerCase();
+      const sorted = sortedPlayers();
+      const filtered = query
+        ? sorted.filter(p => p.name.toLowerCase().includes(query)) : sorted;
+      const rows = filtered.slice(offset, offset + limit).map(p => ({
+        pos: sorted.indexOf(p) + 1, id: p.id, name: p.name,
+        points: p.points, rankName: rankNameFor(p.points), w: p.stats.w }));
+      return wsSend(client.socket, { t: 'rank_leaderboard',
+        total: filtered.length, offset, rows,
+        myPosition: client.accountId ? positionOf(client.accountId) : null });
+    }
+    case 'rank_report': {
+      if (!client.accountId)
+        return rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+      const targetId = String(msg.targetId || '');
+      if (targetId === client.accountId)
+        return rankError(client, 'self_report', 'Você não pode denunciar a si mesmo.');
+      if (!rankedDb.players[targetId])
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      const now = Date.now();
+      const today = rankedDb.reports.filter(r => r.fromId === client.accountId &&
+        now - r.at < 24 * 3600 * 1000).length;
+      if (today >= 5)
+        return rankError(client, 'report_limit',
+          'Limite de denúncias por dia atingido. Obrigado por ajudar.');
+      rankedDb.reports.push({
+        id: 'rep_' + crypto.randomBytes(6).toString('base64url'),
+        fromId: client.accountId, targetId,
+        category: String(msg.category || 'other').slice(0, 32),
+        description: String(msg.description || '').slice(0, 500),
+        matchId: msg.matchId ? String(msg.matchId).slice(0, 64) : null,
+        at: now, status: 'open' });
+      saveRankedDb();
+      return wsSend(client.socket, { t: 'rank_report_ok',
+        message: 'Denúncia registrada. Nossa equipe vai analisar.' });
+    }
+  }
 }
 
 // ---------- Salas publicas e privadas (v1.67) ----------
@@ -981,7 +2086,10 @@ function joinRoom(client, room, viaCode) {
         // a 180s contra o do adversario
         wsSend(client.socket, { t: 'matched', side: i,
           opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
-          roomId: room.id, resumed: true,
+          roomId: room.id, resumed: true, koSide: room.match.koSide,
+          ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
+            opponentRankName: room.ranked.ranksAtStart[1 - i],
+            opponentPoints: room.ranked.pointsAtStart[1 - i] } : {}),
           score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
           goldenGoal: room.match.goldenGoal, tick: room.match.tick,
           // v1.98: seqBase = max(ack, lastSeq) — o cliente
@@ -999,6 +2107,8 @@ function joinRoom(client, room, viaCode) {
       return;
     }
   }
+  if (room.visibility === 'ranked') // v2.02: ranqueada so pela fila
+    return roomError(client, 'not_found', 'Essa sala não existe mais.');
   if (room.match)
     return roomError(client, 'playing', 'Essa sala já está em partida.');
   if (room.players[0] && room.players[1])
@@ -1018,13 +2128,23 @@ function startRoomMatch(room) {
   const m = new Match(a, b);
   room.match = m;
   m.onEnd = () => { // v1.75: fim autoritativo libera a sala p/ revanche
+    const score = m.score.slice(), goalEvents = m.goalEvents.slice();
+    const reason = m.endReason || 'time';
     if (room.match === m) room.match = null;
     for (const p of room.players) if (p && p.match === m) p.match = null;
     touch(room); sendRoom(room); broadcastRooms();
+    // v2.02: fim validado processa o resultado ranqueado (1x so)
+    if (room.ranked) finalizeRankedMatch(room, score, reason, goalEvents, null);
   };
   a.match = m; a.side = 0; b.match = m; b.side = 1;
-  wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id });
-  wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id });
+  const rankedExtra = side => room.ranked
+    ? { ranked: true, matchId: room.ranked.matchId,
+        opponentRankName: room.ranked.ranksAtStart[1 - side],
+        opponentPoints: room.ranked.pointsAtStart[1 - side] } : {};
+  wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
+    koSide: m.koSide, ...rankedExtra(0) });
+  wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
+    koSide: m.koSide, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
   sendRoom(room); broadcastRooms();
@@ -1032,7 +2152,14 @@ function startRoomMatch(room) {
 function destroyRoom(room, message) {
   if (room.closed) return;
   room.closed = true;
-  if (room.match) { room.match.destroy(); room.match = null; }
+  if (room.match) {
+    // v2.02: fechar a sala com partida ranqueada ativa = abandono
+    // do anfitriao (lado 0); placar como esta
+    if (room.ranked && !room.ranked.processed)
+      finalizeRankedMatch(room, room.match.score.slice(), 'abandon',
+        room.match.goalEvents.slice(), 0);
+    room.match.destroy(); room.match = null;
+  }
   for (const p of room.players) {
     if (!p) continue;
     if (!p.gone && message) wsSend(p.socket, { t: 'room_closed', message });
@@ -1053,6 +2180,12 @@ function leaveRoom(client, reason) {
   if (side >= 0) room.players[side] = null;
   if (room.match) {
     const other = room.players[1 - side];
+    // v2.02: saida voluntaria ou graca expirada em partida
+    // ranqueada ativa = abandono de quem saiu (queda dentro da
+    // graca nao chega aqui: so o leaveRoom definitivo processa)
+    if (room.ranked && !room.ranked.processed && side >= 0)
+      finalizeRankedMatch(room, room.match.score.slice(), 'abandon',
+        room.match.goalEvents.slice(), side);
     room.match.destroy(); room.match = null;
     if (other && !other.gone) {
       other.match = null;
@@ -1092,12 +2225,27 @@ setInterval(() => {
 }, SWEEP_MS).unref();
 
 const server = http.createServer((req, res) => {
-  if (req.url === '/health' || req.url === '/') {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch (e) { res.writeHead(400); res.end(); return; }
+  if (url.pathname === '/auth/google/start') // v2.02 login Google
+    return handleGoogleStart(req, res, url);
+  if (url.pathname === '/auth/google/callback') {
+    handleGoogleCallback(req, res, url).catch(e => {
+      console.error('google callback:', e.message);
+      if (!res.headersSent) { res.writeHead(500); res.end(); }
+    });
+    return;
+  }
+  if (url.pathname === '/health' || url.pathname === '/') {
     let playing = 0;
     for (const r of rooms.values()) if (r.match) playing++;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, service: 'futebol-x1-servidor',
-      rooms: rooms.size, matches: playing, clients: clients.size }));
+      rooms: rooms.size, matches: playing, clients: clients.size,
+      ranked: { players: Object.keys(rankedDb.players).length,
+                queue: rankQueue.size, integrityOk: lastIntegrity.ok,
+                googleEnabled: !!GOOGLE_CLIENT_ID } }));
   } else { res.writeHead(404); res.end(); }
 });
 server.on('upgrade', (req, socket) => {
@@ -1105,7 +2253,9 @@ server.on('upgrade', (req, socket) => {
   if (clients.size >= 500) { try { socket.destroy(); } catch (e) {} return; }
   const client = { socket, name: 'Jogador', room: null, match: null,
                    side: 0, gone: false, graceTimer: null,
-                   tokens: 240, tokensAt: Date.now(), joinTries: [] };
+                   tokens: 240, tokensAt: Date.now(), joinTries: [],
+                   accountId: null, rankTokens: 30, rankTokensAt: Date.now(),
+                   googleTries: [], origin: serverOrigin(req) }; // v2.02
   clients.add(client);
   wsAttach(socket, (msg) => {
     if (!msg || typeof msg.t !== 'string') return;
@@ -1115,15 +2265,19 @@ server.on('upgrade', (req, socket) => {
     client.tokensAt = nowR;
     if (client.tokens < 1) return;
     client.tokens -= 1;
-    if (msg.name) client.name = String(msg.name).slice(0, 24) || 'Jogador';
+    // v2.02: nome de rank_* e validado no handler ranqueado
+    if (msg.name && !msg.t.startsWith('rank_'))
+      client.name = String(msg.name).slice(0, 24) || 'Jogador';
     switch (msg.t) {
       case 'hello':
         sendRooms(client); // v1.75: so p/ quem pediu (era amplificacao p/ todos)
         break;
       case 'create_room':
+        removeFromQueue(client, false); // v2.02
         createRoom(client, msg.visibility);
         break;
       case 'join_room':
+        removeFromQueue(client, false);
         joinRoom(client, rooms.get(String(msg.roomId || '')), false);
         break;
       case 'join_code': {
@@ -1135,6 +2289,7 @@ server.on('upgrade', (req, socket) => {
         const code = String(msg.code || '').trim().toUpperCase();
         let found = null;
         for (const r of rooms.values()) if (r.code === code) { found = r; break; }
+        removeFromQueue(client, false); // v2.02
         joinRoom(client, found, true);
         break;
       }
@@ -1152,7 +2307,10 @@ server.on('upgrade', (req, socket) => {
       case 'start_match': {
         const room = client.room;
         if (!room) break;
-        if (room.players[0] !== client)
+        if (room.ranked) // v2.02: sem revanche ranqueada por convite
+          roomError(client, 'ranked_no_rematch',
+            'Partida ranqueada não tem revanche manual. Procure pela fila.');
+        else if (room.players[0] !== client)
           roomError(client, 'not_host', 'Só o anfitrião pode iniciar a partida.');
         else if (room.match)
           roomError(client, 'playing', 'A partida já começou.');
@@ -1220,6 +2378,13 @@ server.on('upgrade', (req, socket) => {
       case 'queue':
         roomError(client, 'outdated', 'Atualize o jogo: o online agora é por salas públicas e privadas.');
         break;
+      case 'rank_auth': case 'rank_name': case 'rank_queue':
+      case 'rank_profile': case 'rank_leaderboard': case 'rank_report':
+      case 'rank_google': case 'rank_google_link_start':
+      case 'rank_google_code': case 'rank_logout': // v2.02
+        Promise.resolve(handleRankMessage(client, msg))
+          .catch(e => console.error('rank:', e.message));
+        break;
     }
   }, () => {
     // queda de conexao: segurar a vaga por um tempo (reconexao
@@ -1227,6 +2392,7 @@ server.on('upgrade', (req, socket) => {
     // passado o prazo, sai de vez e o outro e avisado.
     client.gone = true;
     clients.delete(client);
+    removeFromQueue(client, false); // v2.02: desconexao sai da fila
     // v1.75: sem fantasma — input zerado na queda (antes o
     // desconectado corria/chutava com o ultimo input por 30s)
     if (client.match) {
@@ -1241,7 +2407,13 @@ server.on('upgrade', (req, socket) => {
     if (client.graceTimer.unref) client.graceTimer.unref();
   });
 });
-server.listen(PORT, '0.0.0.0', () => console.log('Futebol X1 servidor (salas) na porta', PORT));
+recoverPendingRanked(); // v2.02: pending do boot + integridade
+if (require.main === module)
+  server.listen(PORT, '0.0.0.0', () => console.log('Futebol X1 servidor (salas) na porta', PORT));
+// Exportado so p/ teste unitario (node server.js segue igual).
+module.exports = { rankIdxFor, rankNameFor, validateRankName,
+  queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
+  rankedDb: () => rankedDb };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {
   for (const room of rooms.values()) if (room.match) room.match.destroy();
