@@ -1,0 +1,1 @@
+{"description":"Servidor autoritativo do Futebol X1 (fila X1, bot apos 20s, fisica 60Hz). Zero dependencias.","engines":{"node":">=18"},"name":"futebol-x1-servidor","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}

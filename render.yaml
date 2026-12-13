@@ -1,0 +1,17 @@
+# Blueprint do Render — Futebol X1 online (teste no plano gratis).
+# No painel: New > Blueprint > escolher o repositorio com esta pasta na raiz.
+# O Render injeta a variavel PORT; o servidor escuta em 0.0.0.0:$PORT.
+services:
+  - type: web
+    name: futebol-x1-servidor
+    runtime: node
+    region: virginia # US East: a regiao do Render mais perto do Brasil
+    plan: free
+    buildCommand: echo "sem dependencias para instalar"
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: BOT_FILL_MS
+        value: "20000"
