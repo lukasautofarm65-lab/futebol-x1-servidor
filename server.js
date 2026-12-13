@@ -8,6 +8,16 @@
 // e separacao final dos corpos apos a bola.
 // v1.70: separacao dos corpos iterativa e a prova de centros
 // coincidentes (estado enviado nunca penetra, nem no canto).
+// v1.75 VARREDURA COMPLETA (auditoria cliente+servidor):
+// relogio/fim/gol-de-ouro autoritativos no servidor, chute nao
+// dispara 2x (claim+latch do mesmo aperto), claim validado
+// (direcao/forca/id monotonico), AIM_SLOW pelo segurar real,
+// fisica na mesma ordem do offline (jogadores+corpos+bola em
+// 4 sub-passos, collidePair com atrito), gol testado no
+// sub-passo com a boca do offline, anti-bola-parada do offline,
+// input seq/kp/pp monotonicos, fantasma zerado na queda,
+// rate-limit, backpressure (estado pulado p/ cliente lento),
+// fragmentacao WS, retomada com placar/tempo/ack/contadores.
 // v1.73 VARREDURA chute/gol/divergencia: gol no MESMO limiar do
 // offline (bola 100% alem da linha; antes era 24px mais fundo e
 // a rede matava a bola antes — gol lento NUNCA era marcado e a
@@ -62,8 +72,16 @@ const SIDE_ESC = 75, BACK_ESC = 105; // grama de escape (cliente v1.49)
 // centro em -60..W+60 e a predicao local ia ate a mureta real,
 // gerando erro/correcao nas bordas (sensacao de lag)
 function clampPlayer(p) {
-  p.x = clamp(p.x, -BACK_ESC + PLAYER_R, W + BACK_ESC - PLAYER_R);
-  p.y = clamp(p.y, -SIDE_ESC + PLAYER_R, H + SIDE_ESC - PLAYER_R);
+  // v1.75: igual ao cliente — mureta zera a velocidade
+  // perpendicular (antes o estado oficial mantinha vx~278
+  // prensado na parede e o contato com a bola usava esse
+  // momentum fantasma, divergindo da predicao local)
+  const xMin = -BACK_ESC + PLAYER_R, xMax = W + BACK_ESC - PLAYER_R;
+  const yMin = -SIDE_ESC + PLAYER_R, yMax = H + SIDE_ESC - PLAYER_R;
+  if (p.x < xMin) { p.x = xMin; if (p.vx < 0) p.vx = 0; }
+  if (p.x > xMax) { p.x = xMax; if (p.vx > 0) p.vx = 0; }
+  if (p.y < yMin) { p.y = yMin; if (p.vy < 0) p.vy = 0; }
+  if (p.y > yMax) { p.y = yMax; if (p.vy > 0) p.vy = 0; }
   const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
   for (const gx of [0, W]) for (const gy of [gy0, gy1]) {
     let dx = p.x - gx, dy = p.y - gy;
@@ -93,8 +111,15 @@ function wsAccept(req, socket) {
   return socket;
 }
 function wsSend(socket, obj) { wsSendRaw(socket, Buffer.from(JSON.stringify(obj))); }
-function wsSendRaw(socket, payload) {
+function wsSendRaw(socket, payload, droppable) {
   if (!socket || socket.destroyed) return;
+  // v1.75 backpressure: cliente lento/morto nao acumula estado
+  // velho na fila TCP (head-of-line atrasava gol/chute e a
+  // memoria crescia sem limite a 60Hz). Estado e pulado; fila
+  // absurda derruba a conexao (a graca de reconexao segura).
+  const queued = socket.writableLength || 0;
+  if (droppable && queued > 65536) return;
+  if (queued > 1048576) { try { socket.destroy(); } catch (e) {} return; }
   const len = payload.length;
   let head;
   if (len < 126) { head = Buffer.alloc(2); head[1] = len; }
@@ -104,13 +129,14 @@ function wsSendRaw(socket, payload) {
   try { socket.write(Buffer.concat([head, payload])); } catch (e) { /* cliente caiu */ }
 }
 function wsAttach(socket, onMessage, onClose) {
-  let buf = Buffer.alloc(0), closed = false;
+  let buf = Buffer.alloc(0), closed = false, frags = null;
   const close = () => { if (!closed) { closed = true; onClose(); } };
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     for (;;) {
       if (buf.length < 2) return;
       const opcode = buf[0] & 0x0f;
+      const fragFin = (buf[0] & 0x80) !== 0;
       const masked = (buf[1] & 0x80) !== 0;
       let len = buf[1] & 0x7f, off = 2;
       if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
@@ -125,14 +151,25 @@ function wsAttach(socket, onMessage, onClose) {
         for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       }
       buf = buf.subarray(off + maskLen + len);
+      if (!masked) { socket.destroy(); return; } // RFC6455: cliente mascara
       if (opcode === 0x8) { socket.end(); close(); return; }        // close
       if (opcode === 0x9) {                                          // ping -> pong
-        const pong = Buffer.from([0x8a, payload.length]);
-        try { socket.write(Buffer.concat([pong, payload])); } catch (e) {}
+        const pl = Math.min(payload.length, 125);
+        const pong = Buffer.from([0x8a, pl]);
+        try { socket.write(Buffer.concat([pong, payload.subarray(0, pl)])); } catch (e) {}
         continue;
       }
-      if (opcode === 0x1) {
-        try { onMessage(JSON.parse(payload.toString('utf8'))); } catch (e) { /* ignora lixo */ }
+      if (opcode === 0x1 || opcode === 0x0) {
+        // v1.75: mensagem fragmentada (FIN=0 + continuacoes) e
+        // remontada; antes a continuacao era descartada e a
+        // mensagem se perdia em silencio
+        if (opcode === 0x1) frags = fragFin ? null : [payload];
+        else if (frags) frags.push(payload);
+        if (!fragFin) continue;
+        const full = frags ? Buffer.concat(frags) : payload;
+        frags = null;
+        if (full.length > 65536) { socket.destroy(); return; }
+        try { onMessage(JSON.parse(full.toString('utf8'))); } catch (e) { /* ignora lixo */ }
       }
     }
   });
@@ -149,7 +186,8 @@ function newPlayer(side) {
            kickFired: false, passFired: false,
            // v1.73: contador de apertos do cliente + claim aplicado
            kickPresses: 0, passPresses: 0, kickClaimId: -1, passClaimId: -1,
-           kickPressAt: 0, passPressAt: 0, kickCancelAt: 0, passCancelAt: 0 };
+           kickPressAt: 0, passPressAt: 0, kickCancelAt: 0, passCancelAt: 0,
+           kickResolved: 0, passResolved: 0, lastSeq: 0 };
 }
 // v1.65: velocidade igual ao offline (accel/freio/grip/reversao/mira)
 function stepPlayerVelocity(p, inp, dt) {
@@ -157,7 +195,9 @@ function stepPlayerVelocity(p, inp, dt) {
   let tx = 0, ty = 0;
   if (m > INPUT_DEADZONE) {
     const mag = Math.min(1, m);
-    const speed = PLAYER_MAX * ((inp.kick || inp.pass) ? AIM_SLOW : 1);
+    const aiming = inp.kh !== undefined || inp.ph !== undefined
+      ? (inp.kh || inp.ph) : (inp.kick || inp.pass); // v1.75: segurar real, nao o buffer pos-soltar
+    const speed = PLAYER_MAX * (aiming ? AIM_SLOW : 1);
     tx = inp.x / m * mag * speed; ty = inp.y / m * mag * speed;
   }
   const dvx = tx - p.vx, dvy = ty - p.vy, sp = Math.hypot(p.vx, p.vy);
@@ -184,6 +224,9 @@ class Match {
     this.players = [newPlayer(0), newPlayer(1)];
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
     this.score = [0, 0];
+    this.timeLeft = Number(process.env.MATCH_SECONDS || 180); this.goldenGoal = false; this.ended = false;
+    this.onEnd = null;
+    this.stuckT = 0; this.stuckAnchor = null;
     this.tick = 0; this.squeezeT = 0;
     this.dead = false;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
@@ -194,7 +237,8 @@ class Match {
       this._acc += Math.min(now - this._last, 250); this._last = now;
       let stepped = false;
       while (this._acc >= 1000 / TICK_HZ) {
-        this._acc -= 1000 / TICK_HZ; this.step(1 / TICK_HZ);
+        this._acc -= 1000 / TICK_HZ;
+        try { this.step(1 / TICK_HZ); } catch (e) { console.error('step', e); }
         stepped = true;
         if (this.dead) break;
       }
@@ -211,17 +255,45 @@ class Match {
   resetPositions() {
     const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
     const keep = this.players.map(p => ({ kp: p.kickPresses, pp: p.passPresses,
-      kc: p.kickClaimId, pc: p.passClaimId, input: p.input }));
+      kc: p.kickClaimId, pc: p.passClaimId, input: p.input,
+      kr: p.kickResolved, pr: p.passResolved, ls: p.lastSeq }));
     this.players = [newPlayer(0), newPlayer(1)];
     this.players.forEach((p, i) => { p.ack = acks[i];
       p.kickPresses = keep[i].kp; p.passPresses = keep[i].pp;
       p.kickClaimId = keep[i].kc; p.passClaimId = keep[i].pc;
+      p.kickResolved = keep[i].kr; p.passResolved = keep[i].pr;
+      p.lastSeq = keep[i].ls;
       p.input = keep[i].input; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
   }
+  endMatch(reason) {
+    if (this.ended) return;
+    this.ended = true;
+    this.broadcast({ t: 'match_end', score: this.score, reason,
+                     goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
+    this.broadcastState();
+    const cb = this.onEnd; this.onEnd = null;
+    this.destroy();
+    if (cb) cb();
+  }
   step(dt) {
-    if (this.dead) return;
+    if (this.dead || this.ended) return;
     this.tick++;
+    // v1.75 RELOGIO AUTORITATIVO: antes cada celular contava o
+    // tempo local (inicio defasado pelo transito, congelava em
+    // background), o gol de ouro nunca encerrava e a sala
+    // ficava presa em "playing" p/ sempre. Agora o servidor
+    // manda no relogio, no gol de ouro e no fim.
+    if (!this.goldenGoal) {
+      this.timeLeft -= dt;
+      if (this.timeLeft <= 0) {
+        this.timeLeft = 0;
+        if (this.score[0] === this.score[1]) {
+          this.goldenGoal = true;
+          this.broadcast({ t: 'golden_goal', score: this.score, tick: this.tick, st: Date.now() });
+        } else { this.endMatch('time'); return; }
+      }
+    }
     for (let i = 0; i < 2; i++) {
       const p = this.players[i], inp = p.input;
       // v1.69: ack = input APLICADO neste tick. Antes o ack era
@@ -230,8 +302,10 @@ class Match {
       // excluia ele e o alvo ficava ~1 tick atras (puxao/lag).
       if (p.pendingAck > p.ack) p.ack = p.pendingAck;
       stepPlayerVelocity(p, inp, dt);
-      p.x += p.vx * dt; p.y += p.vy * dt;
-      clampPlayer(p); // mureta/postes iguais ao cliente
+      // v1.75: posicao anda dentro dos sub-passos, intercalada
+      // com bola/corpos igual ao physicsTick offline (antes o
+      // jogador andava o tick inteiro e a bola depois: angulo
+      // de contato divergia da predicao em disputa)
       p.kickCd = Math.max(0, p.kickCd - dt);
       p.passCd = Math.max(0, p.passCd - dt);
       // v1.73: disparo 1x por APERTO (contador kp/pp do cliente,
@@ -246,10 +320,12 @@ class Match {
       const heldPass = inp.ph !== undefined ? !!inp.ph : !!inp.pass;
       // cliente antigo (sem contador): borda de subida do botao
       if (inp.kp === undefined && inp.kick && !p.prevKick) {
+        p.kickPresses++;
         p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
         p.kickPressAt = nowMs; p.kickCancelAt = 0;
         p.kickAim = { x: inp.x, y: inp.y }; }
       if (inp.pp === undefined && inp.pass && !p.prevPass) {
+        p.passPresses++;
         p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
         p.passPressAt = nowMs; p.passCancelAt = 0;
         p.passAim = { x: inp.x, y: inp.y }; }
@@ -261,9 +337,14 @@ class Match {
       if (!inp.kick) p.kickFired = false;
       if (!inp.pass) p.passFired = false;
       p.prevKick = !!inp.kick; p.prevPass = !!inp.pass;
-      const wantKick = !p.kickFired && (heldKick ||
+      // v1.75: aperto ja resolvido (claim aceito ou latch que
+      // disparou) NUNCA dispara de novo. Antes o claim chegava
+      // antes do input com kp, o input rearmava o latch e o
+      // passe/fake disparava 2x ~45ms depois (forca extra que
+      // o chutador nao previu = divergencia).
+      const wantKick = !p.kickFired && p.kickPresses > p.kickResolved && (heldKick ||
         (nowMs < p.kickLatch && !(p.kickCancelAt && nowMs >= p.kickCancelAt)));
-      const wantPass = !p.passFired && (heldPass ||
+      const wantPass = !p.passFired && p.passPresses > p.passResolved && (heldPass ||
         (nowMs < p.passLatch && !(p.passCancelAt && nowMs >= p.passCancelAt)));
       const b = this.ball;
       const dx = b.x - p.x, dy = b.y - p.y;
@@ -294,13 +375,14 @@ class Match {
         p.vx -= mx * eff * 0.045; p.vy -= my * eff * 0.045;
         const bsp = Math.hypot(b.vx, b.vy);
         if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
-        if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; }
-        else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; }
+        if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0;
+          p.passResolved = p.passPresses; p.passClaimId = p.passPresses; }
+        else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
+          p.kickResolved = p.kickPresses; p.kickClaimId = p.kickPresses; }
         this.broadcastKick(i, Math.round(eff)); // v1.73: aviso imediato aos dois
       }
     }
-    // corpo a corpo: separacao + troca parcial de impulso
-    this.resolveBodies(true);
+    // corpo a corpo roda nos sub-passos (collidePair offline)
     // bola v1.66: mesma fisica do cliente/offline (atrito,
     // parede/poste/rede, contato com momentum, 4 sub-passos) —
     // a simulacao local do cliente nao diverge do servidor
@@ -328,14 +410,39 @@ class Match {
       if (this.squeezeT > 0.3) { this.squeezeT = 0;
         b.vy = (b.y < H / 2 ? -1 : 1) * 280; b.vx *= 0.3; }
     } else this.squeezeT = 0;
+    // v1.75: anti-bola-parada do offline (2,5s no mesmo lugar
+    // -> impulso p/ o centro), autoritativo no servidor
+    if (!this.stuckAnchor ||
+        Math.hypot(b.x - this.stuckAnchor.x, b.y - this.stuckAnchor.y) > 26) {
+      this.stuckAnchor = { x: b.x, y: b.y }; this.stuckT = 0;
+    }
+    this.stuckT += dt;
+    if (this.stuckT > 2.5) {
+      const dx = W / 2 - b.x, dy = H / 2 - b.y, d = Math.hypot(dx, dy);
+      if (d > 10) { b.vx = dx / d * 170; b.vy = dy / d * 170; }
+      this.stuckT = 0; this.stuckAnchor = null;
+    }
     const h = dt / 4;
+    let goalScorer = -1;
     for (let sub = 0; sub < 4; sub++) {
+      for (const p of this.players) {
+        p.x += p.vx * h; p.y += p.vy * h; clampPlayer(p);
+      }
       const prevX = b.x;
       b.x += b.vx * h; b.y += b.vy * h;
       this.ballWalls(prevX, gy0, gy1);
+      // v1.75: gol testado no SUB-PASSO com a boca cheia do
+      // offline (antes 1x/tick e boca estreitada pelo poste:
+      // bola cruzando a <=8px do poste era gol offline e
+      // tabela no servidor)
+      if (b.y > gy0 && b.y < gy1 && (b.x + BALL_R < 0 || b.x - BALL_R > W)) {
+        goalScorer = b.x < 0 ? 1 : 0; break;
+      }
+      this.collidePair();
       for (const p of this.players) this.collideBall(p);
       this.clampBallInside(gy0, gy1);
       for (let k = 0; k < 4; k++) {
+        this.separatePair();
         for (const p of this.players) this.separateBallShared(p);
         this.clampBallInside(gy0, gy1);
       }
@@ -346,18 +453,55 @@ class Match {
     // ~300px/s parava dentro da rede SEM marcar, para sempre —
     // a bola nao voltava pro meio (relato do Lucas). Medido:
     // v=90/160/260 parava em x=1057/1075/1091, placar 0x0.
-    const inMouth = b.y > gy0 + POST_R && b.y < gy1 - POST_R;
-    if (inMouth && (b.x + BALL_R < 0 || b.x - BALL_R > W)) {
-      const scorer = b.x < 0 ? 1 : 0;
+    if (goalScorer >= 0) {
+      const scorer = goalScorer;
       this.score[scorer]++;
-      this.broadcast({ t: 'goal', scorer, score: this.score });
+      this.broadcast({ t: 'goal', scorer, score: this.score,
+                       goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
+      if (this.goldenGoal) { this.endMatch('golden_goal'); return; }
       this.resetPositions();
+      this.stuckT = 0; this.stuckAnchor = null; this.squeezeT = 0;
       this.broadcastState(); // v1.73: meio de campo na hora, sem esperar o snapshot
       this._lastSnap = Date.now();
     }
     // separacao final: a bola pode empurrar um corpo p/ dentro
     // do outro nos sub-passos; o estado enviado nunca penetra
     this.resolveBodies(false);
+  }
+  separatePair() { // igual ao separatePair do cliente/offline
+    const a = this.players[0], c = this.players[1];
+    const min = PLAYER_R * 2;
+    let dx = c.x - a.x, dy = c.y - a.y;
+    let d = Math.hypot(dx, dy);
+    if (d >= min) return;
+    if (d < 0.001) { dx = 1; dy = 0; d = 1; } else { dx /= d; dy /= d; }
+    const push = (min - d) / 2;
+    a.x -= dx * push; a.y -= dy * push;
+    c.x += dx * push; c.y += dy * push;
+    clampPlayer(a); clampPlayer(c);
+  }
+  collidePair() { // igual ao collidePair do cliente/offline:
+    // restituicao por impacto + atrito tangencial (antes o
+    // servidor usava impulso fixo 0,7 sem atrito: deslize
+    // ombro-a-ombro divergia da predicao)
+    const a = this.players[0], c = this.players[1];
+    let dx = c.x - a.x, dy = c.y - a.y;
+    const d = Math.hypot(dx, dy), min = PLAYER_R * 2;
+    if (d >= min) return;
+    if (d < 0.001) { dx = 1; dy = 0; } else { dx /= d; dy /= d; }
+    this.separatePair();
+    const rvx = c.vx - a.vx, rvy = c.vy - a.vy;
+    const rvn = rvx * dx + rvy * dy;
+    if (rvn < 0) {
+      const e = restByImpact(-rvn, 0.30, 0.48, 400);
+      const jn = -(1 + e) * rvn / 2;
+      a.vx -= jn * dx; a.vy -= jn * dy;
+      c.vx += jn * dx; c.vy += jn * dy;
+      const tx = -dy, ty = dx, rvt = rvx * tx + rvy * ty;
+      const jt = clamp(-rvt * 0.16, -Math.abs(jn) * 0.55, Math.abs(jn) * 0.55);
+      a.vx -= jt * tx; a.vy -= jt * ty;
+      c.vx += jt * tx; c.vy += jt * ty;
+    }
   }
   resolveBodies(impulse) {
     // v1.70: iterativo e a prova de centros coincidentes. Antes
@@ -416,16 +560,39 @@ class Match {
     const isPass = msg.power === 350;
     if (!isPass && msg.power !== 640) return;
     const id = msg.id | 0;
-    if (isPass ? id === p.passClaimId : id === p.kickClaimId) return;
+    // v1.75: id monotonico e ainda nao resolvido (antes bastava
+    // alternar ids p/ chutar a cada 45ms sem apertar)
+    const resolved = isPass ? p.passResolved : p.kickResolved;
+    if (id <= resolved || id > resolved + 5) return;
     if (isPass ? p.passCd > 0 : p.kickCd > 0) return;
     const bx = Number(msg.bx), by = Number(msg.by);
     const bvx = Number(msg.bvx), bvy = Number(msg.bvy);
     const px = Number(msg.px), py = Number(msg.py);
     if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return;
-    if (Math.hypot(bvx, bvy) > BALL_MAX + 1) return;
+    // v1.75: forca/direcao coerentes com a formula do offline.
+    // Antes passe de 350 podia lancar a bola a 830 em qualquer
+    // direcao, teleportar ~170px e ate colocar dentro da rede.
+    const effIn = Number(msg.eff);
+    const fakeEff = Math.round(msg.power * 0.38);
+    if (effIn !== msg.power && effIn !== fakeEff) return;
+    const spd = Math.hypot(bvx, bvy);
+    const spdCap = isPass ? 440 : (effIn === fakeEff ? 370 : BALL_MAX);
+    if (spd > spdCap || spd < effIn * 0.45) return;
     if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return; // alcance offline + folga
-    if (Math.hypot(bx - b.x, by - b.y) > 170) return;  // foto perto da bola oficial
-    if (Math.hypot(px - p.x, py - p.y) > 170) return;  // e do jogador oficial
+    if (Math.hypot(bx - b.x, by - b.y) > 130) return;  // foto perto da bola oficial
+    if (Math.hypot(px - p.x, py - p.y) > 130) return;  // e do jogador oficial
+    { // direcao esperada pela formula (contato + mira)
+      let ax = clamp(Number(msg.ax) || 0, -1, 1), ay = clamp(Number(msg.ay) || 0, -1, 1);
+      const am = Math.hypot(ax, ay);
+      if (am > 1) { ax /= am; ay /= am; }
+      const ddx = bx - px, ddy = by - py, dd = Math.hypot(ddx, ddy) || 1;
+      const ux = ddx / dd, uy = ddy / dd;
+      const fake = effIn === fakeEff && !isPass;
+      let mx = fake ? ux * 0.35 + ax * 0.65 : ux * 0.65 + ax * 0.35;
+      let my = fake ? uy * 0.35 + ay * 0.65 : uy * 0.65 + ay * 0.35;
+      const mm = Math.hypot(mx, my) || 1; mx /= mm; my /= mm;
+      if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80) return;
+    }
     // v1.74 NITIDEZ: adota POSICAO + velocidade da foto, avancadas
     // pelo transito de ida estimado (tr, clamp 0-70ms) com o
     // arrasto da fisica. Antes so a velocidade era adotada, na
@@ -435,7 +602,7 @@ class Match {
     // defensor p/ frente o voo inteiro — chute/bola menos
     // nitidos que o offline e divergencia mediana de 13px
     // entre as telas (medido, RTT 54ms).
-    const tr = clamp(Number(msg.tr) || 0, 0, 70) / 1000;
+    const tr = clamp(Number(msg.tr) || 0, 0, 60) / 1000;
     let nx = bx, ny = by, nvx = bvx, nvy = bvy;
     const sub = 4, h = tr / sub;
     for (let i = 0; i < sub && h > 0; i++) {
@@ -448,20 +615,25 @@ class Match {
     }
     nx = clamp(nx, -GOAL_DEPTH + BALL_R, W + GOAL_DEPTH - BALL_R);
     ny = clamp(ny, BALL_R, H - BALL_R);
-    if (Math.hypot(nx - b.x, ny - b.y) > 230) return; // avancada ainda plausivel
+    if (Math.hypot(nx - b.x, ny - b.y) > 190) return; // avancada ainda plausivel
     b.x = nx; b.y = ny; b.vx = nvx; b.vy = nvy;
     // reacao no corpo igual ao offline (o cliente ja reagiu na
     // tela dele; o estado oficial acompanha)
     const eff = clamp(Number(msg.eff) || msg.power, 0, 640);
     const bs = Math.hypot(bvx, bvy) || 1;
     p.vx -= (bvx / bs) * eff * 0.045; p.vy -= (bvy / bs) * eff * 0.045;
-    if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; p.passClaimId = id; }
-    else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; p.kickClaimId = id; }
+    if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0;
+      p.passClaimId = id; p.passResolved = id;
+      p.passPresses = Math.max(p.passPresses, id); }
+    else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
+      p.kickClaimId = id; p.kickResolved = id;
+      p.kickPresses = Math.max(p.kickPresses, id); }
     this.broadcastKick(side, Math.round(eff));
   }
   broadcastState() {
     const b = this.ball;
     this.broadcast({ t: 'state', tick: this.tick, st: Math.round(Date.now() - this._acc), // v1.74: instante do estado (fronteira do tick)
+      timeLeft: +this.timeLeft.toFixed(2), goldenGoal: this.goldenGoal,
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
       players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
                                          vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
@@ -582,7 +754,8 @@ class Match {
   }
   broadcast(obj) {
     const payload = Buffer.from(JSON.stringify(obj));
-    for (const c of this.clients) if (c) wsSendRaw(c.socket, payload);
+    const droppable = obj.t === 'state'; // v1.75: estado velho nao enfileira
+    for (const c of this.clients) if (c && !c.gone) wsSendRaw(c.socket, payload, droppable);
   }
   destroy() { this.dead = true; clearInterval(this.timer); }
 }
@@ -614,12 +787,19 @@ function publicRoomView(room) {
   return { id: room.id, name: room.name, host: room.players[0] ? room.players[0].name : '',
            players: room.players.filter(Boolean).length, status: roomStatus(room) };
 }
-function broadcastRooms() {
+function roomsPayload() {
   const list = [...rooms.values()]
     .filter(r => r.visibility === 'public' && !r.closed)
     .sort((a, b) => a.createdAt - b.createdAt)
     .map(publicRoomView);
-  for (const c of clients) if (!c.gone) wsSend(c.socket, { t: 'rooms', rooms: list });
+  return Buffer.from(JSON.stringify({ t: 'rooms', rooms: list }));
+}
+function broadcastRooms() {
+  const payload = roomsPayload(); // serializa 1x p/ todos
+  for (const c of clients) if (!c.gone) wsSendRaw(c.socket, payload, true);
+}
+function sendRooms(client) { // v1.75: hello responde so a quem pediu
+  if (!client.gone) wsSendRaw(client.socket, roomsPayload(), true);
 }
 function roomView(room, client) {
   const side = room.players.indexOf(client);
@@ -640,6 +820,7 @@ function roomError(client, code, message) {
 function touch(room) { room.lastActivity = Date.now(); }
 function createRoom(client, visibility) {
   if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
+  if (rooms.size >= 200) return roomError(client, 'full', 'Servidor cheio agora. Tenta de novo em instantes.');
   const room = {
     id: 'r' + (++roomSeq) + Date.now().toString(36),
     code: genCode(),
@@ -670,9 +851,19 @@ function joinRoom(client, room, viaCode) {
       if (room.match) {
         client.match = room.match;
         room.match.clients[i] = client;
+        const mp = room.match.players[i];
+        // v1.75: retomada leva placar/tempo/ack/contadores —
+        // antes o cliente zerava tudo e a reconciliacao morria
+        // (ack alto descartava o historico) e o relogio voltava
+        // a 180s contra o do adversario
         wsSend(client.socket, { t: 'matched', side: i,
           opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
-          roomId: room.id, resumed: true });
+          roomId: room.id, resumed: true,
+          score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
+          goldenGoal: room.match.goldenGoal, tick: room.match.tick,
+          seqBase: mp.ack || 0, kickPresses: mp.kickPresses,
+          passPresses: mp.passPresses });
+        room.match.broadcastState();
       }
       touch(room);
       console.log(client.name, 'reconectou na sala', room.code);
@@ -698,6 +889,11 @@ function startRoomMatch(room) {
   const [a, b] = room.players;
   const m = new Match(a, b);
   room.match = m;
+  m.onEnd = () => { // v1.75: fim autoritativo libera a sala p/ revanche
+    if (room.match === m) room.match = null;
+    for (const p of room.players) if (p && p.match === m) p.match = null;
+    touch(room); sendRoom(room); broadcastRooms();
+  };
   a.match = m; a.side = 0; b.match = m; b.side = 1;
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id });
@@ -771,15 +967,23 @@ const server = http.createServer((req, res) => {
 });
 server.on('upgrade', (req, socket) => {
   if (!wsAccept(req, socket)) return;
+  if (clients.size >= 500) { try { socket.destroy(); } catch (e) {} return; }
   const client = { socket, name: 'Jogador', room: null, match: null,
-                   side: 0, gone: false, graceTimer: null };
+                   side: 0, gone: false, graceTimer: null,
+                   tokens: 240, tokensAt: Date.now(), joinTries: [] };
   clients.add(client);
   wsAttach(socket, (msg) => {
     if (!msg || typeof msg.t !== 'string') return;
+    // v1.75 rate-limit por conexao (input legitimo ~60/s + ping)
+    const nowR = Date.now();
+    client.tokens = Math.min(240, client.tokens + (nowR - client.tokensAt) * 0.12);
+    client.tokensAt = nowR;
+    if (client.tokens < 1) return;
+    client.tokens -= 1;
     if (msg.name) client.name = String(msg.name).slice(0, 24) || 'Jogador';
     switch (msg.t) {
       case 'hello':
-        broadcastRooms(); // lista inicial p/ quem acabou de entrar
+        sendRooms(client); // v1.75: so p/ quem pediu (era amplificacao p/ todos)
         break;
       case 'create_room':
         createRoom(client, msg.visibility);
@@ -788,6 +992,11 @@ server.on('upgrade', (req, socket) => {
         joinRoom(client, rooms.get(String(msg.roomId || '')), false);
         break;
       case 'join_code': {
+        const nowJ = Date.now();
+        client.joinTries = client.joinTries.filter(t => nowJ - t < 60000);
+        if (client.joinTries.length >= 12)
+          return roomError(client, 'rate', 'Muitas tentativas de código. Espera um pouco.');
+        client.joinTries.push(nowJ);
         const code = String(msg.code || '').trim().toUpperCase();
         let found = null;
         for (const r of rooms.values()) if (r.code === code) { found = r; break; }
@@ -812,7 +1021,7 @@ server.on('upgrade', (req, socket) => {
           roomError(client, 'not_host', 'Só o anfitrião pode iniciar a partida.');
         else if (room.match)
           roomError(client, 'playing', 'A partida já começou.');
-        else if (!room.players[1])
+        else if (!room.players[1] || room.players[0].gone || room.players[1].gone)
           roomError(client, 'waiting_player', 'Aguardando o segundo jogador entrar na sala.');
         else startRoomMatch(room);
         break;
@@ -823,7 +1032,17 @@ server.on('upgrade', (req, socket) => {
       case 'input':
         if (client.match) {
           const p = client.match.players[client.side];
-          p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
+          // v1.75: seq estritamente crescente (seq gigante/velho
+          // travava o ack e matava o replay do proprio cliente)
+          if (Number.isFinite(msg.seq)) {
+            const sq = msg.seq | 0;
+            if (sq <= p.lastSeq || sq > p.lastSeq + 600) break;
+            p.lastSeq = sq;
+          }
+          let ix = clamp(Number(msg.x) || 0, -1, 1), iy = clamp(Number(msg.y) || 0, -1, 1);
+          const im = Math.hypot(ix, iy);
+          if (im > 1) { ix /= im; iy /= im; } // diagonal igual ao offline (<=1)
+          p.input = { x: ix, y: iy,
                       kick: !!msg.kick, pass: !!msg.pass,
                       kh: msg.kh === undefined ? undefined : !!msg.kh,
                       ph: msg.ph === undefined ? undefined : !!msg.ph,
@@ -835,14 +1054,16 @@ server.on('upgrade', (req, socket) => {
           // 100ms do aperto (toque rapido em alcance ainda sai,
           // toque fora do alcance nao chuta sozinho depois).
           const nowMs = Date.now();
-          if (p.input.kp !== undefined && p.input.kp !== p.kickPresses) {
+          if (p.input.kp !== undefined && p.input.kp > p.kickPresses &&
+              p.input.kp <= p.kickPresses + 5 && p.input.kp > p.kickResolved) {
             p.kickPresses = p.input.kp;
             p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
             p.kickPressAt = nowMs; p.kickCancelAt = 0;
             p.kickAim = { x: clamp(Number(msg.kax) || 0, -1, 1),
                           y: clamp(Number(msg.kay) || 0, -1, 1) };
           }
-          if (p.input.pp !== undefined && p.input.pp !== p.passPresses) {
+          if (p.input.pp !== undefined && p.input.pp > p.passPresses &&
+              p.input.pp <= p.passPresses + 5 && p.input.pp > p.passResolved) {
             p.passPresses = p.input.pp;
             p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
             p.passPressAt = nowMs; p.passCancelAt = 0;
@@ -870,6 +1091,13 @@ server.on('upgrade', (req, socket) => {
     // passado o prazo, sai de vez e o outro e avisado.
     client.gone = true;
     clients.delete(client);
+    // v1.75: sem fantasma — input zerado na queda (antes o
+    // desconectado corria/chutava com o ultimo input por 30s)
+    if (client.match) {
+      const p = client.match.players[client.side];
+      if (p) p.input = { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false,
+                         kp: p.kickPresses, pp: p.passPresses };
+    }
     const room = client.room;
     if (!room) { broadcastRooms(); return; }
     sendRoom(room); broadcastRooms();
