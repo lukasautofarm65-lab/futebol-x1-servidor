@@ -179,3 +179,25 @@ competitivos gerados pelo jogo. Nenhum dado privado aparece no
 ranking (só nome, patente/emblema, pontos, vitórias). Tokens e
 código de recuperação nunca são guardados em texto puro no
 servidor nem expostos a outros jogadores.
+
+## v2.03 — menu principal + páginas públicas (2026-12-13)
+
+- **Login Google obrigatório PAUSADO por decisão do Lucas**
+  (~18:07): para jogo em teste não precisa de tela de login
+  obrigatória nem logout geral. O Google segue **opcional** na
+  central ranqueada (vínculo/recuperação), aguardando o secret na
+  Guara e a publicação do consentimento para o lançamento.
+  Nenhum gate foi publicado; ninguém fica trancado fora.
+- Menu principal: botão SALAS ONLINE removido do menu (sistema de
+  salas do servidor intacto); novo botão **MODO RANQUEADA**
+  preto/dourado com coroa SVG própria acima de PARTIDA RÁPIDA,
+  abrindo a fila ranqueada direto. O card RANKING abre a central
+  na aba Mundial — sem duplicação confusa. Nível/patente abaixo
+  do personagem central removidos só dessa posição (perfil,
+  central e ranking mantêm).
+- Páginas públicas no servidor: `GET /` (página inicial do
+  X1 ARENA com download Android e suporte) e `GET /privacidade`
+  (Política de Privacidade pt-BR/LGPD, contato
+  achadinhosinteligentes66@gmail.com, sem venda de dados), para
+  o branding/consentimento OAuth quando o login for retomado.
+  `/health` segue JSON com `googleEnabled`.

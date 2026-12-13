@@ -2230,6 +2230,153 @@ setInterval(() => {
   }
 }, SWEEP_MS).unref();
 
+
+// ---------- Paginas publicas (branding/consentimento Google) ----------
+// GET / = pagina inicial do X1 ARENA; GET /privacidade = politica.
+// Leves, sem segredos, sem rastreadores. /health segue JSON.
+const PUBLIC_APK_URL = 'https://drive.usercontent.google.com/download?id=' +
+  '11miSZD_DdO_xcZlb5nbdj4hXXHBstVIi&export=download&confirm=t';
+const SUPPORT_EMAIL = 'achadinhosinteligentes66@gmail.com';
+function publicPage(res, title, bodyHtml) {
+  const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + title + ' — X1 ARENA</title>' +
+    '<meta name="description" content="X1 ARENA: duelo de futebol 1v1 ' +
+    'online e offline, salas públicas e privadas, patentes e ranking.">' +
+    '<style>' +
+    '*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,sans-serif;' +
+    'color:#fff;background:radial-gradient(55% 80% at 0% 20%,rgba(37,99,235,.55),transparent 60%),' +
+    'radial-gradient(55% 80% at 100% 20%,rgba(220,38,38,.55),transparent 60%),' +
+    'linear-gradient(#020617 0%,#0a1e3a 42%,#14532d 43%,#166534 100%);min-height:100vh}' +
+    '.flags{height:10px;background:repeating-linear-gradient(90deg,#2563eb 0 56px,' +
+    '#f8fafc 56px 112px,#dc2626 112px 168px,#f5c542 168px 224px)}' +
+    'main{max-width:880px;margin:0 auto;padding:34px 20px 54px}' +
+    '.logo{text-align:center;font-size:clamp(44px,9vw,84px);font-weight:900;' +
+    'letter-spacing:2px;line-height:1;text-shadow:0 4px 18px #000}' +
+    '.logo .x{color:#dbe4f5}.logo .a{color:#ffb020}.crown{font-size:.55em}' +
+    '.sub{text-align:center;color:#fde68a;font-weight:800;font-size:clamp(16px,3vw,22px)}' +
+    '.card{background:rgba(3,6,16,.82);border:1px solid rgba(245,197,66,.65);' +
+    'border-radius:20px;padding:24px;margin:24px 0;box-shadow:0 18px 44px rgba(0,0,0,.55)}' +
+    'h1{font-size:clamp(26px,5vw,40px);margin:0 0 12px}h2{color:#fde68a;margin:26px 0 8px}' +
+    'p,li{color:#e5edff;line-height:1.65;font-size:17px}a{color:#7dd3fc}' +
+    '.btn{display:inline-block;background:linear-gradient(180deg,#fde047,#f59e0b);' +
+    'color:#111827;font-weight:900;text-decoration:none;padding:16px 24px;' +
+    'border-radius:14px;margin:8px 8px 8px 0;box-shadow:0 6px 0 rgba(0,0,0,.45)}' +
+    '.btn.alt{background:linear-gradient(180deg,#38bdf8,#0284c7);color:#fff}' +
+    '.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}' +
+    '.feat{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);' +
+    'border-radius:16px;padding:16px}.feat b{color:#fde68a}' +
+    'footer{text-align:center;color:#cbd5e1;padding:8px 20px 34px;line-height:1.7}' +
+    '</style></head><body><div class="flags"></div><main>' +
+    '<div class="logo"><span class="crown">👑</span> <span class="x">X1</span> ' +
+    '<span class="a">ARENA</span></div>' + bodyHtml + '</main>' +
+    '<footer>X1 ARENA • Suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' +
+    SUPPORT_EMAIL + '</a><br><a href="/">Página inicial</a> • ' +
+    '<a href="/privacidade">Política de Privacidade</a></footer></body></html>';
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'public, max-age=300',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; " +
+      "img-src data:; base-uri 'none'; frame-ancestors 'none'" });
+  res.end(html);
+}
+function homePage(res) {
+  return publicPage(res, 'Página inicial',
+    '<p class="sub">Duelo de futebol 1v1 • Azul × Vermelho • Quem manda na arena?</p>' +
+    '<section class="card"><h1>O jogo</h1>' +
+    '<p>O <b>X1 ARENA</b> é um jogo de futebol 1 contra 1 em arena: ' +
+    'você controla seu jogador, usa CHUTE e PASSE, faz tabela na parede, ' +
+    'marca gols e sobe de patente — Bronze, Prata, Ouro, Diamante e Mestre.</p>' +
+    '<div class="grid">' +
+    '<div class="feat"><b>⚽ Salas online</b><p>Crie sala pública ou privada ' +
+    'com código e chame um amigo para o duelo.</p></div>' +
+    '<div class="feat"><b>🏆 Ranqueada</b><p>Vitória +30, derrota −30. ' +
+    'Ranking mundial, histórico e conquistas.</p></div>' +
+    '<div class="feat"><b>🤖 Partida rápida</b><p>Treine contra o bot e ' +
+    'domine SINGLE, DB e paradinha.</p></div>' +
+     '<div class="feat"><b>🔐 Conta Google</b><p>Vincule o Google na ' +
+    'central ranqueada para guardar patente, pontos e histórico em ' +
+    'qualquer celular.</p></div></div>' +
+    '<p><a class="btn" href="' + PUBLIC_APK_URL + '">⬇️ Baixar o X1 ARENA (Android)</a>' +
+    '<a class="btn alt" href="/privacidade">Política de Privacidade</a></p>' +
+    '<p>Depois de instalar, abra o jogo e jogue. As atualizações ' +
+    'seguintes chegam ' +
+    'dentro do próprio jogo, sem baixar o pacote inteiro de novo.</p>' +
+    '<p>Suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' + SUPPORT_EMAIL +
+    '</a></p></section>');
+}
+function privacyPage(res) {
+  return publicPage(res, 'Política de Privacidade',
+    '<section class="card"><h1>Política de Privacidade</h1>' +
+    '<p><b>Última atualização:</b> 13 de dezembro de 2026.</p>' +
+    '<p>Esta política explica, em linguagem simples, quais dados o ' +
+    '<b>X1 ARENA</b> usa, para quê, e quais são os seus direitos ' +
+    'conforme a Lei Geral de Proteção de Dados (LGPD).</p>' +
+    '<h2>1. Quem é o responsável e como falar conosco</h2>' +
+    '<p>Responsável pelo X1 ARENA e canal de suporte/privacidade: ' +
+    '<a href="mailto:' + SUPPORT_EMAIL + '">' + SUPPORT_EMAIL + '</a>.</p>' +
+    '<h2>2. Dados que coletamos (coleta mínima)</h2><ul>' +
+    '<li><b>Conta Google:</b> identificador da conta (sub), nome, ' +
+    'e-mail verificado e foto de perfil quando fornecidos pelo Google ' +
+    'no login. Nunca pedimos nem recebemos sua senha do Gmail.</li>' +
+    '<li><b>Dados do jogo:</b> nome de jogador, patente, pontos, ' +
+    'vitórias/empates/derrotas, gols, histórico de partidas ranqueadas, ' +
+    'conquistas, denúncias enviadas e registros de auditoria de pontos.</li>' +
+    '<li><b>Dados técnicos mínimos:</b> registros necessários para ' +
+    'funcionamento, segurança e prevenção de abuso (por exemplo, ' +
+    'horários de partidas e tentativas de login). Não coletamos ' +
+    'localização, contatos, fotos do aparelho nem dados sensíveis.</li></ul>' +
+    '<h2>3. Para que usamos</h2><ul>' +
+    '<li>Criar e reconhecer sua conta, inclusive em outro celular ' +
+    'ou após reinstalar o jogo;</li>' +
+    '<li>Manter patente, pontos, ranking, histórico e conquistas;</li>' +
+    '<li>Formar partidas, salas e fila ranqueada;</li>' +
+    '<li>Prevenir trapaça, abuso e farm de pontos;</li>' +
+    '<li>Responder pedidos de suporte.</li></ul>' +
+    '<p>Base legal: execução do serviço que você pede ao jogar e ' +
+    'legítimo interesse em segurança/antiabuso, nos termos da LGPD.</p>' +
+    '<h2>4. O que aparece para outros jogadores</h2>' +
+    '<p>No ranking e nas salas aparecem apenas nome de jogador, ' +
+    'patente/emblema, pontos e vitórias. Seu e-mail não é exibido ' +
+    'para outros jogadores.</p>' +
+    '<h2>5. Compartilhamento</h2>' +
+    '<p><b>Não vendemos seus dados.</b> Compartilhamos apenas o ' +
+    'necessário com provedores que fazem o jogo funcionar: Google ' +
+    '(login) e a hospedagem do servidor. Não usamos seus dados para ' +
+    'publicidade de terceiros.</p>' +
+    '<h2>6. Armazenamento e segurança</h2>' +
+    '<p>Tokens de sessão e código de recuperação são guardados no ' +
+    'servidor apenas como hash. O login Google é validado no servidor ' +
+    '(assinatura, emissor, audiência e validade do token). Nenhum ' +
+    'segredo de servidor fica dentro do jogo.</p>' +
+    '<h2>7. Por quanto tempo guardamos</h2>' +
+    '<p>Enquanto sua conta existir, para preservar sua progressão ' +
+    'permanente. Você pode pedir exclusão da conta e dos dados ' +
+    'associados pelo e-mail de suporte; registros mínimos de ' +
+    'auditoria/segurança podem ser mantidos pelo prazo necessário ' +
+    'para prevenir abuso e cumprir obrigações legais.</p>' +
+    '<h2>8. Seus direitos (LGPD)</h2>' +
+    '<p>Você pode pedir confirmação de tratamento, acesso, correção, ' +
+    'anonimização, portabilidade quando aplicável, eliminação e ' +
+    'informações sobre compartilhamento, escrevendo para ' +
+    '<a href="mailto:' + SUPPORT_EMAIL + '">' + SUPPORT_EMAIL + '</a>. ' +
+    'Responderemos pelo mesmo canal.</p>' +
+    '<h2>9. Crianças e adolescentes</h2>' +
+    '<p>O jogo não é direcionado à coleta de dados de crianças. ' +
+    'Menores devem jogar com conhecimento e acompanhamento do ' +
+    'responsável, que pode pedir exclusão de dados pelo suporte.</p>' +
+    '<h2>10. Armazenamento no aparelho</h2>' +
+    '<p>O jogo guarda no aparelho configurações, layout de controles, ' +
+    'sessão e perfil em cache para abrir rápido e manter suas ' +
+    'preferências. Sair da conta remove a sessão deste aparelho.</p>' +
+    '<h2>11. Mudanças nesta política</h2>' +
+    '<p>Se algo mudar, atualizaremos esta página e a data acima. ' +
+    'Mudanças relevantes de finalidade serão comunicadas no jogo ' +
+    'ou nesta página antes de valerem.</p></section>');
+}
+
+
 const server = http.createServer((req, res) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); }
@@ -2243,7 +2390,14 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  if (url.pathname === '/health' || url.pathname === '/') {
+  if (url.pathname === '/' || url.pathname === '/privacidade') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return;
+    }
+    if (url.pathname === '/') return homePage(res);
+    return privacyPage(res);
+  }
+  if (url.pathname === '/health') {
     let playing = 0;
     for (const r of rooms.values()) if (r.match) playing++;
     res.writeHead(200, { 'Content-Type': 'application/json' });
