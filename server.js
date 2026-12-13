@@ -6,6 +6,8 @@
 // v1.69: ack so do input APLICADO, snapshot coalescido (sem
 // rajada), limites do jogador iguais ao cliente (mureta/postes)
 // e separacao final dos corpos apos a bola.
+// v1.70: separacao dos corpos iterativa e a prova de centros
+// coincidentes (estado enviado nunca penetra, nem no canto).
 // Protocolo (JSON por WebSocket):
 //   cliente -> {t:"hello", name}            identifica + recebe a lista
 //   cliente -> {t:"create_room", visibility:"public"|"private", name}
@@ -311,21 +313,32 @@ class Match {
     this.resolveBodies(false);
   }
   resolveBodies(impulse) {
+    // v1.70: iterativo e a prova de centros coincidentes. Antes
+    // d=0 era ignorado e um unico empurrao metade/metade
+    // deixava residuo com um corpo prensado na mureta/canto
+    // (clamp desfazia metade; medido 70,9px no canto).
     const a = this.players[0], c = this.players[1];
-    const dx = c.x - a.x, dy = c.y - a.y;
-    const d = Math.hypot(dx, dy), min = PLAYER_R * 2;
-    if (d > 0 && d < min) {
-      const ux = dx / d, uy = dy / d, push = (min - d) / 2;
+    const min = PLAYER_R * 2;
+    let dx = c.x - a.x, dy = c.y - a.y;
+    let d = Math.hypot(dx, dy);
+    if (d >= min) return;
+    let ux, uy;
+    if (d < 0.001) { ux = 1; uy = 0; } else { ux = dx / d; uy = dy / d; }
+    for (let i = 0; i < 12; i++) {
+      dx = c.x - a.x; dy = c.y - a.y; d = Math.hypot(dx, dy);
+      if (d >= min - 0.001) break;
+      if (d >= 0.001) { ux = dx / d; uy = dy / d; }
+      const push = (min - d) / 2;
       a.x -= ux * push; a.y -= uy * push;
       c.x += ux * push; c.y += uy * push;
       clampPlayer(a); clampPlayer(c);
-      if (impulse) {
-        const rel = (c.vx - a.vx) * ux + (c.vy - a.vy) * uy;
-        if (rel < 0) {
-          const j = -rel * 0.7; // elasticidade moderada do contato
-          a.vx -= ux * j; a.vy -= uy * j;
-          c.vx += ux * j; c.vy += uy * j;
-        }
+    }
+    if (impulse) {
+      const rel = (c.vx - a.vx) * ux + (c.vy - a.vy) * uy;
+      if (rel < 0) {
+        const j = -rel * 0.7; // elasticidade moderada do contato
+        a.vx -= ux * j; a.vy -= uy * j;
+        c.vx += ux * j; c.vy += uy * j;
       }
     }
   }
