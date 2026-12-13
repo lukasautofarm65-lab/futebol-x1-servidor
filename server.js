@@ -64,6 +64,17 @@
 // (igual ao offline) e login Google (sub validado via JWKS;
 // navegador do sistema + codigo de uso unico, sem segredo no
 // cliente). Protocolo rank_* detalhado no bloco v2.02 abaixo.
+// v2.04 SERVIDOR (sem tocar fisica/salas/reconexao/regras
+// ranqueadas): carteira (coins/diamonds), skins cosmeticas,
+// missoes diarias, recompensa diaria com streak, amigos/
+// bloqueio (bloqueio impede pareamento), exclusao de conta,
+// versao minima p/ fila ranqueada (MIN_CLIENT_VERSION=204),
+// fila com estimativa honesta + timeout de 5 min, moderacao
+// de nomes pt-BR (chat nao tem handler neste servidor: e so
+// cliente; aqui filtramos nomes e registramos) e GET /termos.
+// Amizade NAO e mutua: adicionar poe so na lista de quem
+// adicionou. Dia das missoes/diaria = America/Sao_Paulo
+// (Intl; fallback UTC-3 fixo, equivalente sem horario de verao).
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -1035,19 +1046,129 @@ function achievementMet(id, p) {
     default: return false;
   }
 }
-// Nome do jogo: 2-24 chars, sem controle nem <>.
+// ---------- v2.04: carteira, skins, missoes, diaria ----------
+// Economia separada do ranking: moedas/diamantes NAO compram
+// pontos/patente. Skins sao cosmeticas (cliente desenha as 5).
+const MIN_CLIENT_VERSION = 204;
+const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
+  5 * 60 * 1000); // env so p/ teste/ajuste operacional
+const START_COINS = 340, START_DIAMONDS = 20;
+const SKIN_CATALOG = {
+  neon: { coins: 0 }, branco: { coins: 300 }, listras: { coins: 600 },
+  ouro: { diamonds: 15 }, fogo: { diamonds: 30 },
+};
+const MISSION_DEFS = [
+  { id: 'play1', key: 'play', target: 1, reward: { coins: 40, diamonds: 0 },
+    desc: 'Jogue 1 partida ranqueada' },
+  { id: 'win1', key: 'win', target: 1, reward: { coins: 80, diamonds: 0 },
+    desc: 'Vença 1 partida ranqueada' },
+  { id: 'goals3', key: 'goals', target: 3, reward: { coins: 0, diamonds: 5 },
+    desc: 'Marque 3 gols em partidas ranqueadas' },
+];
+// Dia civil America/Sao_Paulo (missoes/diaria resetam a meia-
+// noite de SP). Intl com fuso; sem ICU de fuso, UTC-3 fixo
+// (Brasil sem horario de verao desde 2019: equivalente).
+let spDayFmt = null;
+try {
+  spDayFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric',
+    month: '2-digit', day: '2-digit' });
+  spDayFmt.format(0); // valida o fuso ja no boot
+} catch (e) { spDayFmt = null; }
+function dayKey(at) {
+  const t = at == null ? Date.now() : at;
+  if (spDayFmt) return spDayFmt.format(t); // YYYY-MM-DD
+  return new Date(t - 3 * 3600 * 1000).toISOString().slice(0, 10);
+}
+function prevDayKey(key) {
+  const d = new Date(key + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+function freshMissions(day) {
+  return { day, play: 0, win: 0, goals: 0, claimed: [] };
+}
+// Garante missoes do dia corrente (reset quando o dia muda).
+function ensureMissionDay(player, at) {
+  const today = dayKey(at);
+  if (!player.missions || player.missions.day !== today)
+    player.missions = freshMissions(today);
+  return player.missions;
+}
+function missionsView(player) {
+  const m = ensureMissionDay(player);
+  return { day: m.day, play: m.play, win: m.win, goals: m.goals,
+    claimed: m.claimed.slice(),
+    list: MISSION_DEFS.map(d => ({
+      id: d.id, desc: d.desc, target: d.target,
+      progress: Math.min(m[d.key], d.target),
+      reward: { coins: d.reward.coins, diamonds: d.reward.diamonds },
+      claimed: m.claimed.includes(d.id),
+      done: m[d.key] >= d.target,
+    })) };
+}
+// ---------- v2.04: moderacao pt-BR (nomes; chat e so cliente) ----------
+// Normaliza acentos e leetspeak basico (0=o,1=i,3=e,4=a,5=s,
+// 7=t,@=a,$=s). Casamento por token (nao substring crua, p/
+// "disputa"/"computador" nao cairem em "puta") + forma compacta
+// p/ "p.u.t.a"/"f i l h o..." e palavras longas distintivas.
+const PROFANITY = ['puta', 'putaria', 'caralho', 'porra', 'merda',
+  'foda', 'foder', 'fodase', 'buceta', 'xoxota', 'piroca', 'cacete',
+  'corno', 'viado', 'bicha', 'baitola', 'arrombado', 'arrombada',
+  'desgracado', 'desgracada', 'filhadaputa', 'vadia', 'vagabunda',
+  'vagabundo', 'babaca', 'otario', 'otaria', 'imbecil', 'retardado',
+  'retardada', 'nazista', 'nazi', 'hitler', 'pedofilo', 'pedofila',
+  'estuprador', 'estupro', 'cuzao', 'siririca', 'punheta',
+  'boquete', 'tesao', 'safada', 'safado', 'piranha', 'escroto',
+  'escrota', 'trouxa', 'bosta', 'cagado'];
+const PROFANITY_SET = new Set(PROFANITY);
+const PROFANITY_LONG = PROFANITY.filter(w => w.length >= 6);
+function normalizeForModeration(text) {
+  return String(text || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/0/g, 'o').replace(/1/g, 'i').replace(/3/g, 'e')
+    .replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't')
+    .replace(/@/g, 'a').replace(/\$/g, 's');
+}
+const collapseRepeats = s => s.replace(/(.)\1+/g, '$1');
+function moderationTokens(text) {
+  return normalizeForModeration(text).split(/[^a-z]+/).filter(Boolean);
+}
+function isOffensiveText(text) {
+  const tokens = moderationTokens(text);
+  for (const tok of tokens)
+    if (PROFANITY_SET.has(tok) || PROFANITY_SET.has(collapseRepeats(tok)))
+      return true;
+  const compact = collapseRepeats(tokens.join(''));
+  if (PROFANITY_SET.has(compact)) return true;
+  // so palavras longas/distintivas como substring do compacto
+  // (ex.: "xcaralhox", "filhadaputa"); curtas gerariam falso
+  // positivo em palavra legitima ("disputa" contem "puta").
+  return PROFANITY_LONG.some(w => compact.includes(collapseRepeats(w)));
+}
+// Mascara token ofensivo com *** (uso futuro se houver repasse
+// de chat; hoje aplicado a nomes de sala/hello).
+function maskProfanity(text) {
+  return String(text || '').split(/(\s+)/).map(part => {
+    if (!part.trim()) return part;
+    return isOffensiveText(part) ? '***' : part;
+  }).join('');
+}
+// Nome do jogo: 2-24 chars, sem controle nem <>, sem ofensa.
 function validateRankName(name) {
   if (typeof name !== 'string') return null;
   const n = name.trim();
   if (n.length < 2 || n.length > 24) return null;
   if (/[<>\u0000-\u001f\u007f]/.test(n)) return null;
+  if (isOffensiveText(n)) return null; // v2.04 moderacao
   return n;
 }
 // Nome vindo do perfil Google: sanitiza em vez de recusar.
 function sanitizeGoogleName(name) {
   const n = String(name || '').replace(/[<>\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ').trim().slice(0, 24).trim();
-  return n.length >= 2 ? n : 'Jogador';
+  if (n.length < 2 || isOffensiveText(n)) return 'Jogador'; // v2.04
+  return n;
 }
 const sha256Hex = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 function secretMatches(secret, hashHex) {
@@ -1082,6 +1203,34 @@ function normalizePlayer(p) {
   if (p.email === undefined) p.email = null;
   if (!p.tokenIssuedAt) p.tokenIssuedAt = p.createdAt || Date.now();
   if (!p.pointsReachedAt) p.pointsReachedAt = p.createdAt || Date.now();
+  // v2.04 migracao: conta antiga ganha carteira/skins/social/
+  // missoes/diaria com os valores iniciais; campo presente e
+  // valido e preservado (saldo 0 continua 0).
+  const nonNegInt = (v, dflt) => Number.isFinite(v)
+    ? Math.max(0, Math.floor(v)) : dflt;
+  p.coins = nonNegInt(p.coins, START_COINS);
+  p.diamonds = nonNegInt(p.diamonds, START_DIAMONDS);
+  p.skinsOwned = Array.isArray(p.skinsOwned)
+    ? [...new Set(p.skinsOwned.filter(s => SKIN_CATALOG[s]))] : [];
+  if (!p.skinsOwned.includes('neon')) p.skinsOwned.unshift('neon');
+  if (!p.skinsOwned.includes(p.equippedSkin)) p.equippedSkin = 'neon';
+  const idList = v => Array.isArray(v)
+    ? [...new Set(v.filter(x => typeof x === 'string' && x && x !== p.id))]
+    : [];
+  p.friends = idList(p.friends);
+  p.blocked = idList(p.blocked);
+  const m = (p.missions && typeof p.missions === 'object') ? p.missions : {};
+  p.missions = {
+    day: typeof m.day === 'string' ? m.day : '',
+    play: nonNegInt(m.play, 0), win: nonNegInt(m.win, 0),
+    goals: nonNegInt(m.goals, 0),
+    claimed: Array.isArray(m.claimed)
+      ? [...new Set(m.claimed.filter(id =>
+          MISSION_DEFS.some(d => d.id === id)))] : [],
+  };
+  const d = (p.daily && typeof p.daily === 'object') ? p.daily : {};
+  p.daily = { lastDay: typeof d.lastDay === 'string' ? d.lastDay : '',
+              streak: nonNegInt(d.streak, 0) };
   return p;
 }
 // load/save isolados: trocar por banco depois nao toca o resto.
@@ -1139,6 +1288,11 @@ function createAccount(name, google) {
     email: google && google.emailVerified ? google.email : null,
     stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
     achievements: {}, history: [], evolution: [{ at: now, points: 0 }],
+    coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
+    skinsOwned: ['neon'], equippedSkin: 'neon',
+    friends: [], blocked: [],
+    missions: freshMissions(dayKey(now)),
+    daily: { lastDay: '', streak: 0 },
   });
   rankedDb.players[id] = player;
   if (player.googleSub) googleSubIndex.set(player.googleSub, id);
@@ -1171,6 +1325,17 @@ function positionOf(playerId) {
   const idx = sortedPlayers().findIndex(p => p.id === playerId);
   return idx < 0 ? null : idx + 1;
 }
+// v2.04: clientes conectados autenticados agora.
+function onlineCount() {
+  let n = 0;
+  for (const c of clients) if (c.accountId && !c.gone) n++;
+  return n;
+}
+function isOnline(accountId) {
+  for (const c of clients)
+    if (c.accountId === accountId && !c.gone) return true;
+  return false;
+}
 function profileOf(player) {
   const idx = rankIdxFor(player.points);
   const next = RANKS[idx + 1] || null;
@@ -1193,6 +1358,17 @@ function profileOf(player) {
     googleLinked: !!player.googleSub,
     emailVerified: !!player.emailVerified,
     email: player.emailVerified ? player.email : null, // so o dono ve
+    // v2.04
+    coins: player.coins, diamonds: player.diamonds,
+    skinsOwned: player.skinsOwned.slice(),
+    equippedSkin: player.equippedSkin,
+    friendCode: player.id,
+    online: onlineCount(),
+    missions: missionsView(player),
+    daily: { streak: player.daily.streak,
+             lastDay: player.daily.lastDay,
+             canClaim: player.daily.lastDay !== dayKey() },
+    event: null, // sem evento real ativo (nao inventar)
   };
 }
 let lastIntegrity = { ok: true, issues: [], at: 0 };
@@ -1223,6 +1399,15 @@ function verifyIntegrity() {
     for (const aid of Object.keys(p.achievements))
       if (!ACHIEVEMENTS.some(a => a.id === aid))
         issues.push(p.id + ': conquista desconhecida ' + aid);
+    // v2.04: carteira/skins/social coerentes
+    if (!Number.isInteger(p.coins) || p.coins < 0 ||
+        !Number.isInteger(p.diamonds) || p.diamonds < 0)
+      issues.push(p.id + ': saldo invalido ' + p.coins + '/' + p.diamonds);
+    if (!p.skinsOwned.includes(p.equippedSkin) ||
+        p.skinsOwned.some(s => !SKIN_CATALOG[s]))
+      issues.push(p.id + ': skin equipada/possuida invalida');
+    if (p.friends.includes(p.id) || p.blocked.includes(p.id))
+      issues.push(p.id + ': amigo/bloqueado de si mesmo');
   }
   const subs = {};
   for (const p of Object.values(rankedDb.players)) if (p.googleSub) {
@@ -1304,6 +1489,15 @@ function applyRankedMatch(matchId) {
     else if (result === 'loss') { s.l++; s.streak = s.streak < 0 ? s.streak - 1 : -1; }
     else { s.d++; s.streak = 0; }
     s.bestStreak = Math.max(s.bestStreak, s.streak);
+    // v2.04 economia + missoes: dentro do processamento
+    // idempotente (status applied barra reprocessar), 1x so.
+    // Vitoria +50, empate +20, derrota +10 coins.
+    const coinsEarned = result === 'win' ? 50 : result === 'draw' ? 20 : 10;
+    p.coins += coinsEarned;
+    const mis = ensureMissionDay(p); // dia da aplicacao (SP)
+    mis.play += 1;
+    if (result === 'win') mis.win += 1;
+    mis.goals += rec.score[i];
     s.gf += rec.score[i]; s.ga += rec.score[1 - i];
     s.peakPoints = Math.max(s.peakPoints, after);
     p.history.push({ matchId, oppId: opp.id,
@@ -1323,6 +1517,7 @@ function applyRankedMatch(matchId) {
       }
     }
     results.push({ player: p, result, before, after, delta, unlocked,
+      coinsEarned,
       rankBefore: rankNameFor(before), rankAfter: rankNameFor(after),
       promoted: rankIdxFor(after) > rankIdxFor(before),
       demoted: rankIdxFor(after) < rankIdxFor(before),
@@ -1339,6 +1534,7 @@ function applyRankedMatch(matchId) {
       before: r.before, after: r.after, rankBefore: r.rankBefore,
       rankAfter: r.rankAfter, promoted: r.promoted, demoted: r.demoted,
       achievements: r.unlocked, position: positionOf(r.player.id),
+      coinsEarned: r.coinsEarned, coins: r.player.coins, // v2.04
       reason: rec.reason, oppName: r.oppName };
     const client = findClientByAccount(r.player.id);
     if (client) wsSend(client.socket, notice);
@@ -1382,14 +1578,28 @@ function recoverPendingRanked() {
     ' google=' + (GOOGLE_CONFIGURED ? 'configurado' : 'desligado (falta GOOGLE_CLIENT_SECRET no ambiente)'));
 }
 // ---------- Fila / matchmaking ----------
-const rankQueue = new Map(); // accountId -> {accountId, client, joinedAt, lastNotifyAt}
+const rankQueue = new Map(); // accountId -> {accountId, client, joinedAt, lastNotifyAt, expiresAt}
+// v2.04 estimativa honesta: media movel das ultimas esperas
+// reais ate parear (os dois lados). Sem dados = null, nunca
+// numero inventado. Memoria do processo (zera no restart).
+const recentQueueWaits = [];
+function queueEstimateMs() {
+  if (!recentQueueWaits.length) return null;
+  const sum = recentQueueWaits.reduce((t, v) => t + v, 0);
+  return Math.round(sum / recentQueueWaits.length);
+}
 function queueRangeForWait(waitSec) {
   return Math.min(1200, 120 + 90 * Math.floor(waitSec / 10));
 }
 function sendQueueState(client, state, message, entry) {
-  const waitSec = entry ? Math.floor((Date.now() - entry.joinedAt) / 1000) : 0;
+  const now = Date.now();
+  const waitedMs = entry ? Math.max(0, now - entry.joinedAt) : 0;
+  const waitSec = Math.floor(waitedMs / 1000);
   wsSend(client.socket, { t: 'rank_queue_state', state, message,
-    waitSec, range: queueRangeForWait(waitSec) });
+    waitSec, range: queueRangeForWait(waitSec),
+    queueSize: rankQueue.size, waitedMs, // v2.04
+    estimateMs: queueEstimateMs(),
+    expiresAt: entry ? entry.expiresAt : null });
 }
 function removeFromQueue(client, notifyCancelled) {
   if (!client.accountId) return;
@@ -1401,6 +1611,11 @@ function removeFromQueue(client, notifyCancelled) {
   }
 }
 function pairRankedPlayers(entryA, entryB) {
+  const pairedAt = Date.now(); // v2.04: espera real p/ estimativa
+  for (const e of [entryA, entryB]) {
+    recentQueueWaits.push(Math.max(0, pairedAt - e.joinedAt));
+    if (recentQueueWaits.length > 20) recentQueueWaits.shift();
+  }
   rankQueue.delete(entryA.accountId);
   rankQueue.delete(entryB.accountId);
   const a = entryA.client, b = entryB.client;
@@ -1439,6 +1654,13 @@ setInterval(() => {
       rankQueue.delete(accountId);
       continue;
     }
+    if (now >= entry.expiresAt) { // v2.04 timeout de fila (5 min)
+      rankQueue.delete(accountId);
+      sendQueueState(c, 'expired',
+        'A busca expirou sem encontrar adversário. ' +
+        'Toque em procurar de novo quando quiser.', entry);
+      continue;
+    }
     if (now - entry.lastNotifyAt >= 5000) { // waitSec/range atualizados
       entry.lastNotifyAt = now;
       sendQueueState(c, 'searching', 'Procurando adversário...', entry);
@@ -1455,6 +1677,9 @@ setInterval(() => {
     for (const other of entries) {
       if (other === entry || used.has(other.accountId)) continue;
       const opp = rankedDb.players[other.accountId];
+      // v2.04: bloqueio impede pareamento nos dois sentidos
+      if (me.blocked.includes(other.accountId) ||
+          opp.blocked.includes(entry.accountId)) continue;
       const diff = Math.abs(me.points - opp.points);
       const waitOther = (now - other.joinedAt) / 1000;
       const range = Math.max(queueRangeForWait(waitMe),
@@ -1771,6 +1996,7 @@ function attachAccount(client, player) {
 function sendAuthOk(client, player, extra) {
   wsSend(client.socket, Object.assign({ t: 'rank_auth_ok',
     playerId: player.id, googleEnabled: GOOGLE_CONFIGURED,
+    minClientVersion: MIN_CLIENT_VERSION, // v2.04
     profile: profileOf(player) }, extra || {}));
   // resultados que chegaram com o jogador offline
   const notices = rankedDb.pendingNotices[player.id] || [];
@@ -1791,6 +2017,7 @@ function sendAuthOk(client, player, extra) {
         matchId: room.ranked.matchId, koSide: room.match.koSide,
         opponentRankName: room.ranked.ranksAtStart[1 - i],
         opponentPoints: room.ranked.pointsAtStart[1 - i],
+        opponentId: room.ranked.ids[1 - i],
         score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
         seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
@@ -1800,7 +2027,36 @@ function sendAuthOk(client, player, extra) {
     }
   }
 }
+// ---------- v2.04: carteira / social ----------
+function sendWallet(client, player, reward) {
+  const out = { t: 'rank_wallet', profile: profileOf(player) };
+  if (reward) out.reward = reward;
+  wsSend(client.socket, out);
+}
+function sendFriends(client, player) {
+  const friends = [];
+  for (const id of player.friends) {
+    const f = rankedDb.players[id];
+    if (!f) continue; // referencia morta nao aparece
+    friends.push({ id: f.id, name: f.name, points: f.points,
+      rankName: rankNameFor(f.points), online: isOnline(f.id) });
+  }
+  wsSend(client.socket, { t: 'rank_friends', friends,
+    blocked: player.blocked.filter(id => rankedDb.players[id]) });
+}
+// Jogador autenticado ou erro padrao (null). Todas as mensagens
+// novas exigem auth e passam pelo rate-limit rank_* existente.
+function requirePlayer(client) {
+  const player = client.accountId
+    ? rankedDb.players[client.accountId] : null;
+  if (!player)
+    rankError(client, 'not_authenticated', 'Entre na sua conta primeiro.');
+  return player || null;
+}
 function handleRankAuth(client, msg) {
+  // v2.04: versao do cliente guardada na conexao (fila exige
+  // >= MIN_CLIENT_VERSION; auth segue p/ versoes antigas)
+  client.clientVersion = Number(msg.clientVersion) || 0;
   const existing = msg.playerId ? rankedDb.players[String(msg.playerId)] : null;
   if (existing && msg.token && secretMatches(msg.token, existing.tokenHash)) {
     if (Date.now() - existing.tokenIssuedAt > SESSION_TTL_MS)
@@ -1856,6 +2112,10 @@ async function handleRankGoogle(client, msg) {
 function handleRankMessage(client, msg) {
   if (rankRateLimited(client))
     return rankError(client, 'rate', 'Muitas mensagens. Espera um pouco.');
+  // v2.04: qualquer rank_* pode atualizar a versao conhecida
+  // (o caminho oficial e o rank_auth; isto cobre Google/codigo)
+  if (msg.clientVersion !== undefined)
+    client.clientVersion = Number(msg.clientVersion) || 0;
   switch (msg.t) {
     case 'rank_auth': return handleRankAuth(client, msg);
     case 'rank_google': return handleRankGoogle(client, msg);
@@ -1937,6 +2197,9 @@ function handleRankMessage(client, msg) {
       }
       if (msg.action !== 'join')
         return rankError(client, 'invalid_action', 'Ação de fila inválida.');
+      if ((client.clientVersion || 0) < MIN_CLIENT_VERSION) // v2.04
+        return rankError(client, 'outdated_client',
+          'Atualize o jogo para a versão mais nova para jogar ranqueada.');
       if (rankQueue.has(client.accountId))
         return rankError(client, 'already_in_queue', 'Você já está procurando partida.');
       // sala ranqueada ja encerrada nao bloqueia procurar de novo
@@ -1946,11 +2209,175 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'in_match', 'Você já está numa partida.');
       if (client.room)
         return rankError(client, 'in_room', 'Saia da sala atual para procurar partida ranqueada.');
+      const joinedAt = Date.now();
       const entry = { accountId: client.accountId, client,
-        joinedAt: Date.now(), lastNotifyAt: Date.now() };
+        joinedAt, lastNotifyAt: joinedAt,
+        expiresAt: joinedAt + QUEUE_TIMEOUT_MS }; // v2.04
       rankQueue.set(client.accountId, entry);
       sendQueueState(client, 'searching', 'Procurando adversário...', entry);
       return;
+    }
+    case 'rank_wallet': { // v2.04
+      const player = requirePlayer(client);
+      if (!player) return;
+      return sendWallet(client, player);
+    }
+    case 'rank_daily_claim': { // v2.04 recompensa diaria
+      const player = requirePlayer(client);
+      if (!player) return;
+      const today = dayKey();
+      if (player.daily.lastDay === today)
+        return rankError(client, 'daily_done',
+          'Você já pegou a recompensa de hoje. Volta amanhã!');
+      const streak = player.daily.lastDay === prevDayKey(today)
+        ? player.daily.streak + 1 : 1;
+      const coins = 50 + 10 * Math.min(streak, 7);
+      const diamonds = streak % 7 === 0 ? 5 : 0;
+      player.coins += coins;
+      player.diamonds += diamonds;
+      player.daily = { lastDay: today, streak };
+      saveRankedDb();
+      return sendWallet(client, player, { coins, diamonds, streak });
+    }
+    case 'rank_mission_claim': { // v2.04
+      const player = requirePlayer(client);
+      if (!player) return;
+      const def = MISSION_DEFS.find(d => d.id === String(msg.id || ''));
+      if (!def)
+        return rankError(client, 'mission_unknown', 'Missão desconhecida.');
+      const mis = ensureMissionDay(player);
+      if (mis.claimed.includes(def.id))
+        return rankError(client, 'mission_done',
+          'Você já resgatou essa missão hoje.');
+      if (mis[def.key] < def.target)
+        return rankError(client, 'mission_locked',
+          'Missão ainda não concluída.');
+      mis.claimed.push(def.id);
+      player.coins += def.reward.coins;
+      player.diamonds += def.reward.diamonds;
+      saveRankedDb();
+      return sendWallet(client, player,
+        { coins: def.reward.coins, diamonds: def.reward.diamonds });
+    }
+    case 'rank_buy_skin': { // v2.04 (compra ja equipa)
+      const player = requirePlayer(client);
+      if (!player) return;
+      const skin = String(msg.skin || '');
+      const cost = SKIN_CATALOG[skin];
+      if (!cost)
+        return rankError(client, 'skin_unknown', 'Skin desconhecida.');
+      if (player.skinsOwned.includes(skin))
+        return rankError(client, 'skin_owned', 'Você já tem essa skin.');
+      if (cost.coins && player.coins < cost.coins)
+        return rankError(client, 'insufficient',
+          'Moedas insuficientes para essa skin.');
+      if (cost.diamonds && player.diamonds < cost.diamonds)
+        return rankError(client, 'insufficient',
+          'Diamantes insuficientes para essa skin.');
+      if (cost.coins) player.coins -= cost.coins;
+      if (cost.diamonds) player.diamonds -= cost.diamonds;
+      player.skinsOwned.push(skin);
+      player.equippedSkin = skin;
+      saveRankedDb();
+      return sendWallet(client, player);
+    }
+    case 'rank_equip_skin': { // v2.04
+      const player = requirePlayer(client);
+      if (!player) return;
+      const skin = String(msg.skin || '');
+      if (!SKIN_CATALOG[skin])
+        return rankError(client, 'skin_unknown', 'Skin desconhecida.');
+      if (!player.skinsOwned.includes(skin))
+        return rankError(client, 'skin_not_owned',
+          'Você ainda não tem essa skin.');
+      player.equippedSkin = skin;
+      saveRankedDb();
+      return sendWallet(client, player);
+    }
+    case 'rank_friends': { // v2.04
+      const player = requirePlayer(client);
+      if (!player) return;
+      return sendFriends(client, player);
+    }
+    case 'rank_friend_add': { // v2.04: NAO mutuo (so quem adiciona)
+      const player = requirePlayer(client);
+      if (!player) return;
+      const code = String(msg.code || '').trim();
+      let target = code ? rankedDb.players[code] : null; // id exato
+      if (!target && code) { // ou nome exato (case-insensitive)
+        const lower = code.toLowerCase();
+        const matches = Object.values(rankedDb.players)
+          .filter(p => p.name.toLowerCase() === lower)
+          .sort((a, b) => a.createdAt - b.createdAt);
+        target = matches[0] || null; // nome repetido: o mais antigo
+      }
+      if (!target)
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      if (target.id === player.id)
+        return rankError(client, 'self', 'Você não pode se adicionar.');
+      if (player.friends.includes(target.id))
+        return rankError(client, 'already', 'Esse jogador já é seu amigo.');
+      if (player.blocked.includes(target.id) ||
+          target.blocked.includes(player.id))
+        return rankError(client, 'blocked',
+          'Não foi possível adicionar esse jogador.');
+      player.friends.push(target.id);
+      saveRankedDb();
+      return sendFriends(client, player);
+    }
+    case 'rank_friend_remove': { // v2.04 (idempotente)
+      const player = requirePlayer(client);
+      if (!player) return;
+      player.friends = player.friends.filter(id => id !== String(msg.id || ''));
+      saveRankedDb();
+      return sendFriends(client, player);
+    }
+    case 'rank_block': { // v2.04: sai dos amigos, barra pareamento
+      const player = requirePlayer(client);
+      if (!player) return;
+      const id = String(msg.id || '');
+      if (id === player.id)
+        return rankError(client, 'self', 'Você não pode se bloquear.');
+      if (!rankedDb.players[id])
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      player.friends = player.friends.filter(f => f !== id);
+      if (!player.blocked.includes(id)) player.blocked.push(id);
+      saveRankedDb();
+      return sendFriends(client, player);
+    }
+    case 'rank_unblock': { // v2.04 (idempotente)
+      const player = requirePlayer(client);
+      if (!player) return;
+      player.blocked = player.blocked.filter(id => id !== String(msg.id || ''));
+      saveRankedDb();
+      return sendFriends(client, player);
+    }
+    case 'rank_delete_account': { // v2.04 exclusao definitiva
+      const player = requirePlayer(client);
+      if (!player) return;
+      if (msg.confirm !== 'EXCLUIR')
+        return rankError(client, 'invalid_confirm',
+          'Confirme a exclusão para apagar sua conta.');
+      const id = player.id;
+      rankQueue.delete(id);
+      // partida/sala ativa: sai antes (ranqueada vira abandono
+      // pela regra existente, com o jogador ainda presente p/
+      // processar; casual so libera a sala)
+      for (const c of [...clients])
+        if (c.accountId === id && c.room) leaveRoom(c);
+      delete rankedDb.players[id];
+      delete rankedDb.pendingNotices[id];
+      if (player.googleSub) googleSubIndex.delete(player.googleSub);
+      for (const other of Object.values(rankedDb.players)) {
+        other.friends = other.friends.filter(f => f !== id);
+        other.blocked = other.blocked.filter(b => b !== id);
+      }
+      // auditoria/partidas antigas ficam como registro minimo
+      // (sem o jogador, nao expoem perfil nem permitem login)
+      for (const c of clients) if (c.accountId === id) c.accountId = null;
+      saveRankedDb();
+      console.log('ranqueado: conta excluida pelo jogador', id);
+      return wsSend(client.socket, { t: 'rank_account_deleted' });
     }
     case 'rank_leaderboard': {
       const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
@@ -2095,7 +2522,8 @@ function joinRoom(client, room, viaCode) {
           roomId: room.id, resumed: true, koSide: room.match.koSide,
           ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
             opponentRankName: room.ranked.ranksAtStart[1 - i],
-            opponentPoints: room.ranked.pointsAtStart[1 - i] } : {}),
+            opponentPoints: room.ranked.pointsAtStart[1 - i],
+            opponentId: room.ranked.ids[1 - i] } : {}),
           score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
           goldenGoal: room.match.goldenGoal, tick: room.match.tick,
           // v1.98: seqBase = max(ack, lastSeq) — o cliente
@@ -2146,7 +2574,8 @@ function startRoomMatch(room) {
   const rankedExtra = side => room.ranked
     ? { ranked: true, matchId: room.ranked.matchId,
         opponentRankName: room.ranked.ranksAtStart[1 - side],
-        opponentPoints: room.ranked.pointsAtStart[1 - side] } : {};
+        opponentPoints: room.ranked.pointsAtStart[1 - side],
+        opponentId: room.ranked.ids[1 - side] } : {};
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
     koSide: m.koSide, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
@@ -2272,7 +2701,8 @@ function publicPage(res, title, bodyHtml) {
     '<span class="a">ARENA</span></div>' + bodyHtml + '</main>' +
     '<footer>X1 ARENA • Suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' +
     SUPPORT_EMAIL + '</a><br><a href="/">Página inicial</a> • ' +
-    '<a href="/privacidade">Política de Privacidade</a></footer></body></html>';
+    '<a href="/privacidade">Política de Privacidade</a> • ' +
+    '<a href="/termos">Termos de Uso</a></footer></body></html>';
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'public, max-age=300',
     'X-Content-Type-Options': 'nosniff',
@@ -2375,6 +2805,54 @@ function privacyPage(res) {
     'Mudanças relevantes de finalidade serão comunicadas no jogo ' +
     'ou nesta página antes de valerem.</p></section>');
 }
+function termsPage(res) { // v2.04
+  return publicPage(res, 'Termos de Uso',
+    '<section class="card"><h1>Termos de Uso</h1>' +
+    '<p><b>Última atualização:</b> 13 de dezembro de 2026.</p>' +
+    '<p>Ao jogar o <b>X1 ARENA</b> você concorda com estes termos. ' +
+    'Se não concordar, não use o jogo.</p>' +
+    '<h2>1. O jogo e a conta</h2>' +
+    '<p>O X1 ARENA é um duelo de futebol 1 contra 1, com salas ' +
+    'online, partida rápida contra o bot e modo ranqueado. Sua ' +
+    'conta guarda nome de jogador, patente, pontos, histórico, ' +
+    'conquistas, moedas, diamantes e skins. Guarde seu código de ' +
+    'recuperação: sem ele (e sem Google vinculado) podemos não ' +
+    'conseguir recuperar sua conta.</p>' +
+    '<h2>2. Regras da ranqueada</h2>' +
+    '<p>Patentes: Bronze (0–119), Prata (120–419), Ouro ' +
+    '(420–1.019), Diamante (1.020–2.019) e Mestre (2.020+). ' +
+    'Vitória validada vale +30 pontos, derrota −30 (piso 0) e ' +
+    'empate 0. Abandonar partida ranqueada conta como derrota. ' +
+    'Só o servidor valida resultado: trapaça, farm de pontos ' +
+    'combinado, uso de bots/scripts ou exploração de falhas ' +
+    'podem gerar punição, inclusive exclusão da conta.</p>' +
+    '<h2>3. Moedas, diamantes e skins</h2>' +
+    '<p>Moedas e diamantes são itens virtuais do jogo, sem valor ' +
+    'em dinheiro, não transferíveis e não reembolsáveis. Eles ' +
+    'compram apenas itens cosméticos (skins): nunca pontos, ' +
+    'patentes ou vantagem em partida.</p>' +
+    '<h2>4. Conduta</h2>' +
+    '<p>Use um nome de jogador respeitoso. São proibidos nomes ' +
+    'ofensivos, assédio, ameaças, discurso de ódio, spam e ' +
+    'qualquer tentativa de prejudicar outros jogadores ou o ' +
+    'servidor. Você pode bloquear jogadores e denunciar abusos ' +
+    'dentro do jogo.</p>' +
+    '<h2>5. Exclusão de conta</h2>' +
+    '<p>Você pode excluir sua conta dentro do jogo ou pedindo ' +
+    'pelo suporte. A exclusão é definitiva: patente, pontos, ' +
+    'moedas, diamantes e skins são apagados e não voltam.</p>' +
+    '<h2>6. Disponibilidade</h2>' +
+    '<p>O jogo está em evolução e pode passar por manutenção, ' +
+    'atualizações e instabilidade. Podemos alterar regras, ' +
+    'recompensas e itens para manter o jogo justo, avisando ' +
+    'nesta página quando a mudança for relevante. Para jogar ' +
+    'ranqueada pode ser exigida a versão mais nova do jogo.</p>' +
+    '<h2>7. Privacidade e suporte</h2>' +
+    '<p>O uso dos seus dados está descrito na ' +
+    '<a href="/privacidade">Política de Privacidade</a>. ' +
+    'Dúvidas e suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' +
+    SUPPORT_EMAIL + '</a>.</p></section>');
+}
 
 
 const server = http.createServer((req, res) => {
@@ -2390,11 +2868,13 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  if (url.pathname === '/' || url.pathname === '/privacidade') {
+  if (url.pathname === '/' || url.pathname === '/privacidade' ||
+      url.pathname === '/termos') { // v2.04 /termos
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return;
     }
     if (url.pathname === '/') return homePage(res);
+    if (url.pathname === '/termos') return termsPage(res);
     return privacyPage(res);
   }
   if (url.pathname === '/health') {
@@ -2403,8 +2883,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, service: 'futebol-x1-servidor',
       rooms: rooms.size, matches: playing, clients: clients.size,
+      online: onlineCount(), // v2.04 autenticados conectados
+      minClientVersion: MIN_CLIENT_VERSION,
       ranked: { players: Object.keys(rankedDb.players).length,
                 queue: rankQueue.size, integrityOk: lastIntegrity.ok,
+                online: onlineCount(),
+                minClientVersion: MIN_CLIENT_VERSION,
                 googleEnabled: GOOGLE_CONFIGURED } }));
   } else { res.writeHead(404); res.end(); }
 });
@@ -2414,7 +2898,8 @@ server.on('upgrade', (req, socket) => {
   const client = { socket, name: 'Jogador', room: null, match: null,
                    side: 0, gone: false, graceTimer: null,
                    tokens: 240, tokensAt: Date.now(), joinTries: [],
-                   accountId: null, rankTokens: 30, rankTokensAt: Date.now(),
+                   accountId: null, clientVersion: 0, // v2.04
+                   rankTokens: 30, rankTokensAt: Date.now(),
                    googleTries: [], origin: serverOrigin(req) }; // v2.02
   clients.add(client);
   wsAttach(socket, (msg) => {
@@ -2425,9 +2910,17 @@ server.on('upgrade', (req, socket) => {
     client.tokensAt = nowR;
     if (client.tokens < 1) return;
     client.tokens -= 1;
-    // v2.02: nome de rank_* e validado no handler ranqueado
-    if (msg.name && !msg.t.startsWith('rank_'))
-      client.name = String(msg.name).slice(0, 24) || 'Jogador';
+    // v2.02: nome de rank_* e validado no handler ranqueado.
+    // v2.04: nome fora do ranqueado (sala/hello) passa pela
+    // moderacao — ofensivo vira *** e fica registrado no log.
+    // (Chat/quickchat nao tem handler neste servidor.)
+    if (msg.name && !msg.t.startsWith('rank_')) {
+      const rawName = String(msg.name).slice(0, 24);
+      const cleanName = maskProfanity(rawName);
+      if (cleanName !== rawName)
+        console.log('moderacao: nome filtrado:', rawName, '->', cleanName);
+      client.name = cleanName || 'Jogador';
+    }
     switch (msg.t) {
       case 'hello':
         sendRooms(client); // v1.75: so p/ quem pediu (era amplificacao p/ todos)
@@ -2542,6 +3035,12 @@ server.on('upgrade', (req, socket) => {
       case 'rank_profile': case 'rank_leaderboard': case 'rank_report':
       case 'rank_google': case 'rank_google_link_start':
       case 'rank_google_code': case 'rank_logout': // v2.02
+      case 'rank_wallet': case 'rank_daily_claim': // v2.04
+      case 'rank_mission_claim': case 'rank_buy_skin':
+      case 'rank_equip_skin': case 'rank_friends':
+      case 'rank_friend_add': case 'rank_friend_remove':
+      case 'rank_block': case 'rank_unblock':
+      case 'rank_delete_account':
         Promise.resolve(handleRankMessage(client, msg))
           .catch(e => console.error('rank:', e.message));
         break;
@@ -2573,6 +3072,10 @@ if (require.main === module)
 // Exportado so p/ teste unitario (node server.js segue igual).
 module.exports = { rankIdxFor, rankNameFor, validateRankName,
   queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
+  // v2.04 (teste unitario)
+  MIN_CLIENT_VERSION, SKIN_CATALOG, MISSION_DEFS, dayKey, prevDayKey,
+  isOffensiveText, maskProfanity, normalizePlayer, profileOf,
+  queueEstimateMs,
   rankedDb: () => rankedDb };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {

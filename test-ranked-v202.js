@@ -78,6 +78,11 @@ class Client {
     });
   }
   send(obj) {
+    // v2.04: fila ranqueada exige clientVersion>=204 no auth;
+    // o cliente deste teste se declara atual (o bloqueio de
+    // versao antiga e coberto pelo test-v204.js)
+    if (obj.t === 'rank_auth' && obj.clientVersion === undefined)
+      obj = { ...obj, clientVersion: 204 };
     const payload = Buffer.from(JSON.stringify(obj));
     const mask = crypto.randomBytes(4);
     let head;

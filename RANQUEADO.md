@@ -201,3 +201,37 @@ servidor nem expostos a outros jogadores.
   achadinhosinteligentes66@gmail.com, sem venda de dados), para
   o branding/consentimento OAuth quando o login for retomado.
   `/health` segue JSON com `googleEnabled`.
+
+## v2.03 (2026-12-13)
+- Login Google obrigatorio PAUSADO por decisao do Lucas
+  (~18:07): sem gate, sem logout geral; Google opcional
+  como na v2.02, googleEnabled=false ate colar o secret
+  na Guara. Gate preservado em backup, nao publicado.
+- Paginas publicas GET / e GET /privacidade no ar (200)
+  para branding futuro do consentimento OAuth.
+- Apos redeploy, ranked players 2 -> 0: filesystem Guara
+  reiniciou; permanencia exige hospedagem definitiva+banco.
+- Cliente v2.03: menu novo + Central Ranqueada premium
+  com trilha de todos os elos/pontuacao (visual apenas).
+
+## v2.04 (2026-12-13 noite) — lobby premium + sistemas de lançamento
+- Carteira/economia na conta: coins/diamonds, 5 skins
+  (neon gratis, branco 300c, listras 600c, ouro 15d, fogo 30d),
+  compra equipa; partida ranqueada paga +50/+20/+10 coins 1x
+  (idempotente). Missoes diarias play1/win1/goals3 + recompensa
+  diaria com streak (dia America/Sao_Paulo).
+- Social real: amigos por codigo/nome (nao mutuo), bloquear
+  (barra pareamento nos dois sentidos), comunidade com online
+  real + top5. CLUBE escondido no cliente (sem sistema real).
+- Fila: estimativa honesta (media movel, null sem dados),
+  timeout 5min estado expired, queueSize/waitedMs/expiresAt.
+  Versao minima cliente 204 p/ fila (auth antigo ok).
+- Moderacao: filtro palavroes pt-BR nomes/chat de sala,
+  denunciar+bloquear no fim/historico, sem punicao automatica.
+- Conta: excluir conta real (confirm EXCLUIR), /termos publico.
+- Permanencia: RANKED_DATA_FILE p/ volume definitivo; Guara
+  trial segue SEM garantia (filesystem pode resetar) — decisao
+  de hospedagem definitiva e do Lucas, antes de ~2026-12-16.
+- Testes: test-v204 67/67, ranked 80/80, auditoria 17/17,
+  salas 31/31, parede/offline TODOS OK, v175 6/6, stuck OK,
+  sync sem NaN.
