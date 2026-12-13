@@ -276,18 +276,27 @@ class Match {
         const power = isPass ? 350 : 640; // CHUTE/PASSE v1.60
         const aimInp = (isPass ? p.passAim : p.kickAim) || inp;
         const im = Math.hypot(aimInp.x, aimInp.y);
-        const ax = im > 0.1 ? ux * 0.65 + (aimInp.x / im) * 0.35 : ux;
-        const ay = im > 0.1 ? uy * 0.65 + (aimInp.y / im) * 0.35 : uy;
-        const am = Math.hypot(ax, ay) || 1;
-        // mesma formula do cliente/offline (keep + momentum)
-        const keep = isPass ? 0.04 : 0.22, mom = isPass ? 0.13 : 0.17;
-        b.vx = (ax / am) * power + b.vx * keep + p.vx * mom;
-        b.vy = (ay / am) * power + b.vy * keep + p.vy * mom;
+        // v1.74 NITIDEZ: formula IDENTICA ao tryKick do offline —
+        // mira crua (sem normalizar), FAKE, keep/mom do fake e
+        // reacao no corpo. Antes o chute do latch saia com
+        // direcao/forca diferentes do offline e do claim.
+        const fake = !isPass && im > 0.25 && d > (PLAYER_R + BALL_R + 18) * 0.82 &&
+          (ux * aimInp.x + uy * aimInp.y) / im < -0.35;
+        let mx = fake ? ux * 0.35 + aimInp.x * 0.65 : ux * 0.65 + aimInp.x * 0.35;
+        let my = fake ? uy * 0.35 + aimInp.y * 0.65 : uy * 0.65 + aimInp.y * 0.35;
+        const mm = Math.hypot(mx, my);
+        if (mm < 0.001) { mx = ux; my = uy; } else { mx /= mm; my /= mm; }
+        const eff = fake ? power * 0.38 : power;
+        const keep = fake ? 0.10 : (isPass ? 0.04 : 0.22);
+        const mom = fake ? 0.05 : (isPass ? 0.13 : 0.17);
+        b.vx = mx * eff + b.vx * keep + p.vx * mom;
+        b.vy = my * eff + b.vy * keep + p.vy * mom;
+        p.vx -= mx * eff * 0.045; p.vy -= my * eff * 0.045;
         const bsp = Math.hypot(b.vx, b.vy);
         if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
         if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; }
         else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; }
-        this.broadcastKick(i, power); // v1.73: aviso imediato aos dois
+        this.broadcastKick(i, Math.round(eff)); // v1.73: aviso imediato aos dois
       }
     }
     // corpo a corpo: separacao + troca parcial de impulso
@@ -382,7 +391,13 @@ class Match {
   }
   broadcastKick(side, power) {
     const b = this.ball;
-    this.broadcast({ t: 'kick', side, power, tick: this.tick,
+    // v1.74: tick fracionario = fase real do relogio do servidor
+    // no instante do evento (a bola do claim ja vem avancada ate
+    // "agora"); o cliente extrapola o horizonte a partir dai sem
+    // erro de ate 1 tick.
+    const phase = Math.min(1.5, (this._acc + (Date.now() - this._last)) / (1000 / TICK_HZ));
+    this.broadcast({ t: 'kick', side, power, st: Date.now(),
+      tick: +(this.tick + phase).toFixed(3),
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
   }
@@ -411,14 +426,42 @@ class Match {
     if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return; // alcance offline + folga
     if (Math.hypot(bx - b.x, by - b.y) > 170) return;  // foto perto da bola oficial
     if (Math.hypot(px - p.x, py - p.y) > 170) return;  // e do jogador oficial
-    b.vx = bvx; b.vy = bvy;
+    // v1.74 NITIDEZ: adota POSICAO + velocidade da foto, avancadas
+    // pelo transito de ida estimado (tr, clamp 0-70ms) com o
+    // arrasto da fisica. Antes so a velocidade era adotada, na
+    // posicao velha da bola oficial: a trajetoria do servidor
+    // nascia atrasada pelo transito (~17-25px no voo de chute),
+    // a correcao puxava quem chutou p/ tras e empurrava o
+    // defensor p/ frente o voo inteiro — chute/bola menos
+    // nitidos que o offline e divergencia mediana de 13px
+    // entre as telas (medido, RTT 54ms).
+    const tr = clamp(Number(msg.tr) || 0, 0, 70) / 1000;
+    let nx = bx, ny = by, nvx = bvx, nvy = bvy;
+    const sub = 4, h = tr / sub;
+    for (let i = 0; i < sub && h > 0; i++) {
+      const sp = Math.hypot(nvx, nvy);
+      if (sp > 0) {
+        const dec = (BALL_ROLL + BALL_DRAG_LIN * sp + BALL_DRAG_QUAD * sp * sp) * h;
+        const ns = Math.max(0, sp - dec); nvx *= ns / sp; nvy *= ns / sp;
+      }
+      nx += nvx * h; ny += nvy * h;
+    }
+    nx = clamp(nx, -GOAL_DEPTH + BALL_R, W + GOAL_DEPTH - BALL_R);
+    ny = clamp(ny, BALL_R, H - BALL_R);
+    if (Math.hypot(nx - b.x, ny - b.y) > 230) return; // avancada ainda plausivel
+    b.x = nx; b.y = ny; b.vx = nvx; b.vy = nvy;
+    // reacao no corpo igual ao offline (o cliente ja reagiu na
+    // tela dele; o estado oficial acompanha)
+    const eff = clamp(Number(msg.eff) || msg.power, 0, 640);
+    const bs = Math.hypot(bvx, bvy) || 1;
+    p.vx -= (bvx / bs) * eff * 0.045; p.vy -= (bvy / bs) * eff * 0.045;
     if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; p.passClaimId = id; }
     else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; p.kickClaimId = id; }
-    this.broadcastKick(side, msg.power);
+    this.broadcastKick(side, Math.round(eff));
   }
   broadcastState() {
     const b = this.ball;
-    this.broadcast({ t: 'state', tick: this.tick,
+    this.broadcast({ t: 'state', tick: this.tick, st: Math.round(Date.now() - this._acc), // v1.74: instante do estado (fronteira do tick)
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
       players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
                                          vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
@@ -775,7 +818,7 @@ server.on('upgrade', (req, socket) => {
         break;
       }
       case 'ping':
-        wsSend(client.socket, { t: 'pong', ts: msg.ts }); // ping real no HUD
+        wsSend(client.socket, { t: 'pong', ts: msg.ts, st: Date.now() }); // v1.74: st p/ offset de relogio do cliente
         break;
       case 'input':
         if (client.match) {
