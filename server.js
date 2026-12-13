@@ -3,6 +3,9 @@
 // Guara Cloud (Sao Paulo): a plataforma injeta PORT; o servico
 // escuta em 0.0.0.0:$PORT e responde GET /health.
 // v1.67: SALAS PUBLICAS E PRIVADAS (sem pareamento aleatorio).
+// v1.69: ack so do input APLICADO, snapshot coalescido (sem
+// rajada), limites do jogador iguais ao cliente (mureta/postes)
+// e separacao final dos corpos apos a bola.
 // Protocolo (JSON por WebSocket):
 //   cliente -> {t:"hello", name}            identifica + recebe a lista
 //   cliente -> {t:"create_room", visibility:"public"|"private", name}
@@ -43,6 +46,25 @@ const KICK_LATCH_MS = 500; // toque rapido nao se perde entre ticks
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
 const WALL_REST = 0.68, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
 const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
+const SIDE_ESC = 75, BACK_ESC = 105; // grama de escape (cliente v1.49)
+// v1.69: mesmos limites do cliente — antes o servidor prendia o
+// centro em -60..W+60 e a predicao local ia ate a mureta real,
+// gerando erro/correcao nas bordas (sensacao de lag)
+function clampPlayer(p) {
+  p.x = clamp(p.x, -BACK_ESC + PLAYER_R, W + BACK_ESC - PLAYER_R);
+  p.y = clamp(p.y, -SIDE_ESC + PLAYER_R, H + SIDE_ESC - PLAYER_R);
+  const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
+  for (const gx of [0, W]) for (const gy of [gy0, gy1]) {
+    let dx = p.x - gx, dy = p.y - gy;
+    const d = Math.hypot(dx, dy), min = PLAYER_R + POST_R;
+    if (d < min) {
+      if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
+      p.x = gx + dx * min; p.y = gy + dy * min;
+      const vn = p.vx * dx + p.vy * dy;
+      if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
+    }
+  }
+}
 const restByImpact = (imp, soft, hard, full) => {
   const t = clamp(imp / full, 0, 1); return soft + (hard - soft) * t * t * (3 - 2 * t); };
 
@@ -59,9 +81,9 @@ function wsAccept(req, socket) {
   socket.setNoDelay(true);
   return socket;
 }
-function wsSend(socket, obj) {
+function wsSend(socket, obj) { wsSendRaw(socket, Buffer.from(JSON.stringify(obj))); }
+function wsSendRaw(socket, payload) {
   if (!socket || socket.destroyed) return;
-  const payload = Buffer.from(JSON.stringify(obj));
   const len = payload.length;
   let head;
   if (len < 126) { head = Buffer.alloc(2); head[1] = len; }
@@ -110,7 +132,7 @@ function wsAttach(socket, onMessage, onClose) {
 // ---------- Partida ----------
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
-           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0,
+           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0, pendingAck: 0,
            kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false,
            kickAim: null, passAim: null,
            kickFired: false, passFired: false };
@@ -152,13 +174,23 @@ class Match {
     this.dead = false;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
-    this._last = Date.now(); this._acc = 0;
+    this._last = Date.now(); this._acc = 0; this._lastSnap = 0;
     this.timer = setInterval(() => {
       const now = Date.now();
       this._acc += Math.min(now - this._last, 250); this._last = now;
+      let stepped = false;
       while (this._acc >= 1000 / TICK_HZ) {
         this._acc -= 1000 / TICK_HZ; this.step(1 / TICK_HZ);
+        stepped = true;
         if (this.dead) break;
+      }
+      // v1.69: UM snapshot por vez, no maximo ~60/s. Timer
+      // atrasado (CPU fraca da Guara) nao cospe 3 estados em
+      // rajada p/ o celular parsear/corrigir de uma vez —
+      // rajada vira tremor/lag percebido. Estado pulado nao
+      // faz falta: cliente preve local e reconcilia no ultimo.
+      if (stepped && !this.dead && now - this._lastSnap >= 15) {
+        this._lastSnap = now; this.broadcastState();
       }
     }, 8);
   }
@@ -173,9 +205,14 @@ class Match {
     this.tick++;
     for (let i = 0; i < 2; i++) {
       const p = this.players[i], inp = p.input;
+      // v1.69: ack = input APLICADO neste tick. Antes o ack era
+      // marcado na RECEPCAO: snapshot podia confirmar input que
+      // ainda nao tinha mexido o jogador, o replay do cliente
+      // excluia ele e o alvo ficava ~1 tick atras (puxao/lag).
+      if (p.pendingAck > p.ack) p.ack = p.pendingAck;
       stepPlayerVelocity(p, inp, dt);
-      p.x = clamp(p.x + p.vx * dt, -60, W + 60);   // jogador pode sair na grama
-      p.y = clamp(p.y + p.vy * dt, -60, H + 60);
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      clampPlayer(p); // mureta/postes iguais ao cliente
       p.kickCd = Math.max(0, p.kickCd - dt);
       // v1.66: chute/passe armado — toque rapido (latch 300ms)
       // ou segurar ate a bola entrar no alcance (igual offline);
@@ -222,22 +259,7 @@ class Match {
       }
     }
     // corpo a corpo: separacao + troca parcial de impulso
-    {
-      const a = this.players[0], c = this.players[1];
-      const dx = c.x - a.x, dy = c.y - a.y;
-      const d = Math.hypot(dx, dy), min = PLAYER_R * 2;
-      if (d > 0 && d < min) {
-        const ux = dx / d, uy = dy / d, push = (min - d) / 2;
-        a.x -= ux * push; a.y -= uy * push;
-        c.x += ux * push; c.y += uy * push;
-        const rel = (c.vx - a.vx) * ux + (c.vy - a.vy) * uy;
-        if (rel < 0) {
-          const j = -rel * 0.7; // elasticidade moderada do contato
-          a.vx -= ux * j; a.vy -= uy * j;
-          c.vx += ux * j; c.vy += uy * j;
-        }
-      }
-    }
+    this.resolveBodies(true);
     // bola v1.66: mesma fisica do cliente/offline (atrito,
     // parede/poste/rede, contato com momentum, 4 sub-passos) —
     // a simulacao local do cliente nao diverge do servidor
@@ -284,14 +306,37 @@ class Match {
       this.broadcast({ t: 'goal', scorer, score: this.score });
       this.resetPositions();
     }
-    if (this.tick % (TICK_HZ / SNAP_HZ) === 0) {
-      this.broadcast({ t: 'state', tick: this.tick,
-        ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
-        players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
-                                           vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
-                                           ack: p.ack || 0 })),
-        score: this.score });
+    // separacao final: a bola pode empurrar um corpo p/ dentro
+    // do outro nos sub-passos; o estado enviado nunca penetra
+    this.resolveBodies(false);
+  }
+  resolveBodies(impulse) {
+    const a = this.players[0], c = this.players[1];
+    const dx = c.x - a.x, dy = c.y - a.y;
+    const d = Math.hypot(dx, dy), min = PLAYER_R * 2;
+    if (d > 0 && d < min) {
+      const ux = dx / d, uy = dy / d, push = (min - d) / 2;
+      a.x -= ux * push; a.y -= uy * push;
+      c.x += ux * push; c.y += uy * push;
+      clampPlayer(a); clampPlayer(c);
+      if (impulse) {
+        const rel = (c.vx - a.vx) * ux + (c.vy - a.vy) * uy;
+        if (rel < 0) {
+          const j = -rel * 0.7; // elasticidade moderada do contato
+          a.vx -= ux * j; a.vy -= uy * j;
+          c.vx += ux * j; c.vy += uy * j;
+        }
+      }
     }
+  }
+  broadcastState() {
+    const b = this.ball;
+    this.broadcast({ t: 'state', tick: this.tick,
+      ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
+      players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
+                                         vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
+                                         ack: p.ack || 0 })),
+      score: this.score });
   }
   clampBallInside(gy0, gy1) {
     const b = this.ball;
@@ -378,7 +423,7 @@ class Match {
     const invB = 1 / BALL_MASS, invP = 1 / PLAYER_MASS, tot = invB + invP;
     b.x += dx * overlap * (invB / tot); b.y += dy * overlap * (invB / tot);
     p.x -= dx * overlap * (invP / tot); p.y -= dy * overlap * (invP / tot);
-    p.x = clamp(p.x, -60, W + 60); p.y = clamp(p.y, -60, H + 60);
+    clampPlayer(p);
   }
   collideBall(p) { // contato classico com massa/momentum (offline)
     const b = this.ball;
@@ -405,7 +450,10 @@ class Match {
     const sp = Math.hypot(b.vx, b.vy);
     if (sp > BALL_MAX) { b.vx *= BALL_MAX / sp; b.vy *= BALL_MAX / sp; }
   }
-  broadcast(obj) { for (const c of this.clients) if (c) wsSend(c.socket, obj); }
+  broadcast(obj) {
+    const payload = Buffer.from(JSON.stringify(obj));
+    for (const c of this.clients) if (c) wsSendRaw(c.socket, payload);
+  }
   destroy() { this.dead = true; clearInterval(this.timer); }
 }
 
@@ -647,7 +695,7 @@ server.on('upgrade', (req, socket) => {
           const p = client.match.players[client.side];
           p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
                       kick: !!msg.kick, pass: !!msg.pass };
-          if (Number.isFinite(msg.seq)) p.ack = Math.max(p.ack || 0, msg.seq | 0);
+          if (Number.isFinite(msg.seq)) p.pendingAck = Math.max(p.pendingAck || 0, msg.seq | 0);
         }
         break;
       // 'queue' (pareamento antigo) nao existe mais: cliente velho
