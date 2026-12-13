@@ -5,6 +5,7 @@
 // Protocolo (JSON por WebSocket):
 //   cliente -> {t:"queue", name:"Lucas"}        entra na fila
 //   cliente -> {t:"input", x:-1..1, y:-1..1, kick:bool, pass:bool}
+//   cliente -> {t:"ping", ts}  servidor -> {t:"pong", ts}
 //   servidor -> {t:"waiting"} | {t:"matched", side:0|1, opponent:"nome"}
 //   servidor -> {t:"state", tick, ball:{x,y,vx,vy}, players:[{x,y,vx,vy},...], score:[a,b]}
 //   servidor -> {t:"goal", scorer:0|1, score:[a,b]} | {t:"opponent_left"}
@@ -14,7 +15,7 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 8080);
 const BOT_FILL_MS = Number(process.env.BOT_FILL_MS || 20000); // fila vazia -> bot
-const TICK_HZ = 60, SNAP_HZ = 20;
+const TICK_HZ = 60, SNAP_HZ = 30; // v1.62: broadcast 20->30Hz (fluidez)
 
 // Mesmas dimensoes/constantes-base do cliente v1.60 (assets/index.html)
 const W = 1060, H = 580, GOAL = 196, GOAL_DEPTH = 82;
@@ -260,6 +261,8 @@ server.on('upgrade', (req, socket) => {
     if (msg.t === 'queue' && !client.match) {
       client.name = String(msg.name || 'Jogador').slice(0, 24);
       joinQueue(client);
+    } else if (msg.t === 'ping') {
+      wsSend(client.socket, { t: 'pong', ts: msg.ts }); // ping real no HUD
     } else if (msg.t === 'input' && client.match) {
       const p = client.match.players[client.side];
       p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
