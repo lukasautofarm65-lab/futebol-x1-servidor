@@ -84,7 +84,7 @@ const KICK_DISPUTE_MS = 70; // v1.98 auditoria: janela da disputa simultanea.
   // andou ~45px — segundo toque apos a janela funciona normal.
 const BTN_COOLDOWN = 0.045; // mesmo cooldown por botao do offline
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
-const WALL_REST = 0.68, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
+const WALL_REST = 0.88, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
 const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
 const SIDE_ESC = 75, BACK_ESC = 105; // grama de escape (cliente v1.49)
 // v1.69: mesmos limites do cliente — antes o servidor prendia o
@@ -765,17 +765,17 @@ class Match {
     const inOpening = b.y > gy0 + POST_R && b.y < gy1 - POST_R;
     if (b.y < BALL_R) { b.y = BALL_R;
       if (b.vy < 0) { const imp = -b.vy;
-        b.vy = imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vx *= 0.965; } }
+        b.vy = imp * restByImpact(imp, 0.45, WALL_REST, 300); b.vx *= 0.98; } }
     else if (b.y > H - BALL_R) { b.y = H - BALL_R;
       if (b.vy > 0) { const imp = b.vy;
-        b.vy = -imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vx *= 0.965; } }
+        b.vy = -imp * restByImpact(imp, 0.45, WALL_REST, 300); b.vx *= 0.98; } }
     if (!inOpening) {
       if (b.x < BALL_R && prevX >= 0) { b.x = BALL_R;
         if (b.vx < 0) { const imp = -b.vx;
-          b.vx = imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vy *= 0.965; } }
+          b.vx = imp * restByImpact(imp, 0.45, WALL_REST, 300); b.vy *= 0.98; } }
       else if (b.x > W - BALL_R && prevX <= W) { b.x = W - BALL_R;
         if (b.vx > 0) { const imp = b.vx;
-          b.vx = -imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vy *= 0.965; } }
+          b.vx = -imp * restByImpact(imp, 0.45, WALL_REST, 300); b.vy *= 0.98; } }
     }
     // v1.98: gol na MESMA ordem logica do offline — depois das
     // paredes de fundo, antes de rede/postes (mesmo limiar e
@@ -823,6 +823,32 @@ class Match {
     // nem todos: collideBall chamava sem clamp depois)
     this.clampBallInside(H / 2 - GOAL / 2, H / 2 + GOAL / 2);
   }
+  wallPinDrag(p) {
+    // v1.99 PRENSA NA PAREDE: igual ao cliente — bola encostada
+    // na linha e jogador prensando: atrito tangencial arrasta a
+    // bola junto ao longo da parede, ate a velocidade tangencial
+    // do jogador, nunca alem; reacao leve no corpo.
+    const b = this.ball;
+    const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
+    let nx = 0, ny = 0;
+    if (b.y <= BALL_R + 1.5) ny = -1;
+    else if (b.y >= H - BALL_R - 1.5) ny = 1;
+    else if (!(b.y > gy0 + POST_R && b.y < gy1 - POST_R)) {
+      if (b.x <= BALL_R + 1.5) nx = -1;
+      else if (b.x >= W - BALL_R - 1.5) nx = 1;
+    }
+    if (!nx && !ny) return;
+    if (p.vx * nx + p.vy * ny < 30 && (p.x - b.x) * nx + (p.y - b.y) * ny > -20) return;
+    const tx = -ny, ty = nx;
+    const vtB = b.vx * tx + b.vy * ty, vtP = p.vx * tx + p.vy * ty;
+    if (vtB * vtP < 0 || Math.abs(vtB) >= Math.abs(vtP)) return;
+    if (!nx && ((b.x <= BALL_R + 1.5 && vtP < 0) || (b.x >= W - BALL_R - 1.5 && vtP > 0))) return;
+    if (!ny && ((b.y <= BALL_R + 1.5 && vtP * ty < 0) || (b.y >= H - BALL_R - 1.5 && vtP * ty > 0))) return;
+    const dv = (vtP - vtB) * 0.18;
+    b.vx += dv * tx; b.vy += dv * ty;
+    p.vx -= dv * tx * (BALL_MASS / PLAYER_MASS) * 0.3;
+    p.vy -= dv * ty * (BALL_MASS / PLAYER_MASS) * 0.3;
+  }
   collideBall(p) { // contato classico com massa/momentum (offline)
     const b = this.ball;
     let dx = b.x - p.x, dy = b.y - p.y;
@@ -845,6 +871,7 @@ class Match {
       b.vx += jt / BALL_MASS * tx; b.vy += jt / BALL_MASS * ty;
       p.vx -= jt / PLAYER_MASS * tx; p.vy -= jt / PLAYER_MASS * ty;
     }
+    this.wallPinDrag(p);
     const sp = Math.hypot(b.vx, b.vy);
     if (sp > BALL_MAX) { b.vx *= BALL_MAX / sp; b.vy *= BALL_MAX / sp; }
   }
