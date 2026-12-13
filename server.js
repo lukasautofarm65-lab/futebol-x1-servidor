@@ -1,22 +1,34 @@
-// Futebol X1 — servidor autoritativo (Fase 1), zero dependencias.
+// Futebol X1 — servidor autoritativo, zero dependencias.
 // Node >= 18. Uso local: PORT=8080 node server.js
-// Render: a plataforma injeta PORT; o servico escuta em 0.0.0.0:$PORT
-// e responde GET /health (health check do render.yaml).
+// Guara Cloud (Sao Paulo): a plataforma injeta PORT; o servico
+// escuta em 0.0.0.0:$PORT e responde GET /health.
+// v1.67: SALAS PUBLICAS E PRIVADAS (sem pareamento aleatorio).
 // Protocolo (JSON por WebSocket):
-//   cliente -> {t:"queue", name:"Lucas"}        entra na fila
+//   cliente -> {t:"hello", name}            identifica + recebe a lista
+//   cliente -> {t:"create_room", visibility:"public"|"private", name}
+//   cliente -> {t:"join_room", roomId, name}     sala publica da lista
+//   cliente -> {t:"join_code", code, name}       sala privada pelo codigo
+//   cliente -> {t:"leave_room"} | {t:"close_room"} | {t:"start_match"}
 //   cliente -> {t:"input", seq, x:-1..1, y:-1..1, kick:bool, pass:bool}
 //   cliente -> {t:"ping", ts}  servidor -> {t:"pong", ts}
-//   servidor -> {t:"waiting"} | {t:"matched", side:0|1, opponent:"nome"}
+//   servidor -> {t:"rooms", rooms:[{id,name,host,players,status}]}
+//     status: "waiting"|"full"|"playing"|"offline" (publicas apenas)
+//   servidor -> {t:"room", room:{id,code,visibility,name,status,
+//     you:{side,host}, players:[{name,host,connected},...]}}
+//   servidor -> {t:"room_error", code, message}
+//   servidor -> {t:"matched", side:0|1, opponent:"nome", roomId}
 //   servidor -> {t:"state", tick, ball:{x,y,vx,vy}, players:[{x,y,vx,vy,ack},...], score:[a,b]}
 //     ack = seq do ultimo input recebido daquele jogador (v1.63:
 //     o cliente reaplica os inputs > ack sobre a posicao oficial)
-//   servidor -> {t:"goal", scorer:0|1, score:[a,b]} | {t:"opponent_left"}
+//   servidor -> {t:"goal", scorer:0|1, score:[a,b]}
+//   servidor -> {t:"opponent_left"} | {t:"room_closed", message}
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 8080);
-const BOT_FILL_MS = Number(process.env.BOT_FILL_MS || 20000); // fila vazia -> bot
+const ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 10 * 60 * 1000); // sala aguardando sem atividade expira
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 30000); // queda no meio: segurar a vaga
 const TICK_HZ = 60, SNAP_HZ = 60; // v1.65: broadcast 60Hz; v1.66: fisica da bola igual ao cliente/offline
 
 // Mesmas dimensoes/constantes-base do cliente v1.60 (assets/index.html)
@@ -131,7 +143,7 @@ function stepPlayerVelocity(p, inp, dt) {
   if (ns > cap) { p.vx *= cap / ns; p.vy *= cap / ns; }
 }
 class Match {
-  constructor(a, b) { // b pode ser null = bot
+  constructor(a, b) { // dois jogadores reais da sala (sem bot)
     this.clients = [a, b];
     this.players = [newPlayer(0), newPlayer(1)];
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
@@ -156,16 +168,9 @@ class Match {
     this.players.forEach((p, i) => { p.ack = acks[i]; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
   }
-  botInput() { // bot simples: persegue a bola, chuta perto dela
-    const p = this.players[1], b = this.ball;
-    const dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy) || 1;
-    p.input = { x: dx / d, y: dy / d,
-      kick: d < PLAYER_R + BALL_R + 6 && p.kickCd <= 0, pass: false };
-  }
   step(dt) {
     if (this.dead) return;
     this.tick++;
-    if (!this.clients[1]) this.botInput();
     for (let i = 0; i < 2; i++) {
       const p = this.players[i], inp = p.input;
       stepPlayerVelocity(p, inp, dt);
@@ -404,74 +409,270 @@ class Match {
   destroy() { this.dead = true; clearInterval(this.timer); }
 }
 
-// ---------- Fila / conexoes ----------
-let waiting = null; // {client, since, timer}
-const matches = new Set();
-function startMatch(a, b) {
-  const m = new Match(a, b);
-  matches.add(m);
-  a.match = m; a.side = 0;
-  wsSend(a.socket, { t: 'matched', side: 0, opponent: b ? b.name : 'Bot (treino)' });
-  if (b) { b.match = m; b.side = 1;
-           wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name }); }
-  console.log('partida iniciada:', a.name, 'vs', b ? b.name : 'BOT', '| ativas:', matches.size);
-}
-function joinQueue(client) {
-  if (waiting && waiting.client !== client && !waiting.client.gone) {
-    const other = waiting.client;
-    clearTimeout(waiting.timer); waiting = null;
-    startMatch(other, client);
-    return;
+// ---------- Salas publicas e privadas (v1.67) ----------
+// Sem pareamento aleatorio e sem bot: o jogador cria a sala
+// (publica = aparece na lista p/ todos; privada = so pelo
+// codigo) e o anfitriao inicia quando os dois estao dentro.
+const rooms = new Map();       // id -> room
+const clients = new Set();     // todos os conectados (recebem a lista)
+let roomSeq = 0;
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
+function genCode() {
+  for (;;) {
+    let code = '';
+    for (let i = 0; i < 6; i++) code += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
+    let taken = false;
+    for (const r of rooms.values()) if (r.code === code) { taken = true; break; }
+    if (!taken) return code;
   }
-  wsSend(client.socket, { t: 'waiting' });
-  const timer = setTimeout(() => {
-    if (waiting && waiting.client === client && !client.gone) {
-      waiting = null; startMatch(client, null); // bot preenche a fila
+}
+function roomStatus(room) {
+  if (room.closed) return 'offline';
+  if (room.match) return 'playing';
+  const n = room.players.filter(Boolean).length;
+  return n >= 2 ? 'full' : 'waiting';
+}
+function publicRoomView(room) {
+  return { id: room.id, name: room.name, host: room.players[0] ? room.players[0].name : '',
+           players: room.players.filter(Boolean).length, status: roomStatus(room) };
+}
+function broadcastRooms() {
+  const list = [...rooms.values()]
+    .filter(r => r.visibility === 'public' && !r.closed)
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .map(publicRoomView);
+  for (const c of clients) if (!c.gone) wsSend(c.socket, { t: 'rooms', rooms: list });
+}
+function roomView(room, client) {
+  const side = room.players.indexOf(client);
+  return { id: room.id, code: room.code, visibility: room.visibility,
+           name: room.name, status: roomStatus(room),
+           you: { side, host: side === 0 },
+           players: room.players.map((p, i) => p
+             ? { name: p.name, host: i === 0, connected: !p.gone }
+             : null) };
+}
+function sendRoom(room) {
+  for (const p of room.players) if (p && !p.gone)
+    wsSend(p.socket, { t: 'room', room: roomView(room, p) });
+}
+function roomError(client, code, message) {
+  wsSend(client.socket, { t: 'room_error', code, message });
+}
+function touch(room) { room.lastActivity = Date.now(); }
+function createRoom(client, visibility) {
+  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
+  const room = {
+    id: 'r' + (++roomSeq) + Date.now().toString(36),
+    code: genCode(),
+    visibility: visibility === 'private' ? 'private' : 'public',
+    name: 'Sala de ' + client.name,
+    players: [client, null],
+    match: null, closed: false,
+    createdAt: Date.now(), lastActivity: Date.now(),
+  };
+  rooms.set(room.id, room);
+  client.room = room; client.side = 0;
+  console.log('sala criada:', room.visibility, room.code, 'por', client.name, '| salas:', rooms.size);
+  sendRoom(room); broadcastRooms();
+}
+function joinRoom(client, room, viaCode) {
+  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
+  if (!room || room.closed)
+    return roomError(client, 'not_found', viaCode
+      ? 'Código inválido: nenhuma sala com esse código.' : 'Essa sala não existe mais.');
+  // reconexao: vaga segurada de quem caiu (mesmo nome) volta
+  // p/ a sala — inclusive no meio da partida
+  for (let i = 0; i < 2; i++) {
+    const p = room.players[i];
+    if (p && p.gone && p.name === client.name) {
+      clearTimeout(p.graceTimer);
+      room.players[i] = client;
+      client.room = room; client.side = i;
+      if (room.match) {
+        client.match = room.match;
+        room.match.clients[i] = client;
+        wsSend(client.socket, { t: 'matched', side: i,
+          opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
+          roomId: room.id, resumed: true });
+      }
+      touch(room);
+      console.log(client.name, 'reconectou na sala', room.code);
+      sendRoom(room); broadcastRooms();
+      return;
     }
-  }, BOT_FILL_MS);
-  waiting = { client, timer };
-}
-function leave(client) {
-  client.gone = true;
-  if (waiting && waiting.client === client) { clearTimeout(waiting.timer); waiting = null; }
-  if (client.match) {
-    const m = client.match;
-    for (const c of m.clients) if (c && c !== client) wsSend(c.socket, { t: 'opponent_left' });
-    m.destroy(); matches.delete(m);
-    client.match = null;
   }
+  if (room.match)
+    return roomError(client, 'playing', 'Essa sala já está em partida.');
+  if (room.players[0] && room.players[1])
+    return roomError(client, 'full', 'Essa sala já está cheia (2/2).');
+  // vaga: lado 1 normalmente; se o anfitriao saiu e a sala ficou
+  // com o convidado, quem entra vira o novo anfitriao (lado 0)
+  const side = room.players[0] ? 1 : 0;
+  room.players[side] = client;
+  client.room = room; client.side = side;
+  touch(room);
+  console.log(client.name, 'entrou na sala', room.code, '| jogadores:',
+              room.players.filter(Boolean).length + '/2');
+  sendRoom(room); broadcastRooms();
 }
+function startRoomMatch(room) {
+  const [a, b] = room.players;
+  const m = new Match(a, b);
+  room.match = m;
+  a.match = m; a.side = 0; b.match = m; b.side = 1;
+  wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id });
+  wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id });
+  touch(room);
+  console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
+  sendRoom(room); broadcastRooms();
+}
+function destroyRoom(room, message) {
+  if (room.closed) return;
+  room.closed = true;
+  if (room.match) { room.match.destroy(); room.match = null; }
+  for (const p of room.players) {
+    if (!p) continue;
+    if (!p.gone && message) wsSend(p.socket, { t: 'room_closed', message });
+    if (p.room === room) { p.room = null; p.match = null; }
+  }
+  room.players = [null, null];
+  rooms.delete(room.id);
+  console.log('sala encerrada:', room.code, '| salas:', rooms.size);
+  broadcastRooms();
+}
+// Sai da sala (voluntario ou queda definitiva). Durante a
+// partida, quem fica e avisado e a sala volta p/ aguardando.
+function leaveRoom(client, reason) {
+  const room = client.room;
+  if (!room) return;
+  client.room = null; client.match = null;
+  const side = room.players.indexOf(client);
+  if (side >= 0) room.players[side] = null;
+  if (room.match) {
+    const other = room.players[1 - side];
+    room.match.destroy(); room.match = null;
+    if (other && !other.gone) {
+      other.match = null;
+      wsSend(other.socket, { t: 'opponent_left', message: reason || 'O adversário saiu da partida.' });
+    }
+  }
+  touch(room);
+  const remaining = room.players.filter(Boolean);
+  if (!remaining.length) { destroyRoom(room); return; }
+  // anfitriao saiu: o convidado assume a sala (lado 0)
+  if (!room.players[0] && room.players[1]) {
+    room.players[0] = room.players[1]; room.players[1] = null;
+    room.players[0].side = 0;
+    room.name = 'Sala de ' + room.players[0].name;
+  }
+  sendRoom(room); broadcastRooms();
+}
+// Limpeza automatica: sala aguardando/cheia sem atividade
+// expira; sala em partida so morre se os dois sumirem (a queda
+// de um jogador ja encerra a partida em leaveRoom).
+setInterval(() => {
+  const now = Date.now();
+  for (const room of [...rooms.values()]) {
+    if (room.closed) continue;
+    const alive = room.players.filter(p => p && !p.gone).length;
+    if (!alive) { destroyRoom(room); continue; }
+    if (!room.match && now - room.lastActivity > ROOM_TTL_MS)
+      destroyRoom(room, 'A sala expirou por inatividade.');
+  }
+}, 30000).unref();
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
+    let playing = 0;
+    for (const r of rooms.values()) if (r.match) playing++;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, service: 'futebol-x1-servidor',
-      matches: matches.size, waiting: waiting ? 1 : 0 }));
+      rooms: rooms.size, matches: playing, clients: clients.size }));
   } else { res.writeHead(404); res.end(); }
 });
 server.on('upgrade', (req, socket) => {
   if (!wsAccept(req, socket)) return;
-  const client = { socket, name: 'Jogador', match: null, side: 0, gone: false };
+  const client = { socket, name: 'Jogador', room: null, match: null,
+                   side: 0, gone: false, graceTimer: null };
+  clients.add(client);
   wsAttach(socket, (msg) => {
     if (!msg || typeof msg.t !== 'string') return;
-    if (msg.t === 'queue' && !client.match) {
-      client.name = String(msg.name || 'Jogador').slice(0, 24);
-      joinQueue(client);
-    } else if (msg.t === 'ping') {
-      wsSend(client.socket, { t: 'pong', ts: msg.ts }); // ping real no HUD
-    } else if (msg.t === 'input' && client.match) {
-      const p = client.match.players[client.side];
-      p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
-                  kick: !!msg.kick, pass: !!msg.pass };
-      if (Number.isFinite(msg.seq)) p.ack = Math.max(p.ack || 0, msg.seq | 0);
+    if (msg.name) client.name = String(msg.name).slice(0, 24) || 'Jogador';
+    switch (msg.t) {
+      case 'hello':
+        broadcastRooms(); // lista inicial p/ quem acabou de entrar
+        break;
+      case 'create_room':
+        createRoom(client, msg.visibility);
+        break;
+      case 'join_room':
+        joinRoom(client, rooms.get(String(msg.roomId || '')), false);
+        break;
+      case 'join_code': {
+        const code = String(msg.code || '').trim().toUpperCase();
+        let found = null;
+        for (const r of rooms.values()) if (r.code === code) { found = r; break; }
+        joinRoom(client, found, true);
+        break;
+      }
+      case 'leave_room':
+        leaveRoom(client);
+        break;
+      case 'close_room': {
+        const room = client.room;
+        if (!room) break;
+        if (room.players[0] !== client)
+          roomError(client, 'not_host', 'Só o anfitrião pode encerrar a sala.');
+        else destroyRoom(room, 'O anfitrião encerrou a sala.');
+        break;
+      }
+      case 'start_match': {
+        const room = client.room;
+        if (!room) break;
+        if (room.players[0] !== client)
+          roomError(client, 'not_host', 'Só o anfitrião pode iniciar a partida.');
+        else if (room.match)
+          roomError(client, 'playing', 'A partida já começou.');
+        else if (!room.players[1])
+          roomError(client, 'waiting_player', 'Aguardando o segundo jogador entrar na sala.');
+        else startRoomMatch(room);
+        break;
+      }
+      case 'ping':
+        wsSend(client.socket, { t: 'pong', ts: msg.ts }); // ping real no HUD
+        break;
+      case 'input':
+        if (client.match) {
+          const p = client.match.players[client.side];
+          p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
+                      kick: !!msg.kick, pass: !!msg.pass };
+          if (Number.isFinite(msg.seq)) p.ack = Math.max(p.ack || 0, msg.seq | 0);
+        }
+        break;
+      // 'queue' (pareamento antigo) nao existe mais: cliente velho
+      // recebe erro claro em vez de ficar esperando para sempre
+      case 'queue':
+        roomError(client, 'outdated', 'Atualize o jogo: o online agora é por salas públicas e privadas.');
+        break;
     }
-  }, () => leave(client));
+  }, () => {
+    // queda de conexao: segurar a vaga por um tempo (reconexao
+    // do mesmo aparelho volta p/ a sala/partida pelo codigo);
+    // passado o prazo, sai de vez e o outro e avisado.
+    client.gone = true;
+    clients.delete(client);
+    const room = client.room;
+    if (!room) { broadcastRooms(); return; }
+    sendRoom(room); broadcastRooms();
+    client.graceTimer = setTimeout(() => leaveRoom(client, 'O adversário desconectou.'), RECONNECT_GRACE_MS);
+    if (client.graceTimer.unref) client.graceTimer.unref();
+  });
 });
-server.listen(PORT, '0.0.0.0', () => console.log('Futebol X1 servidor na porta', PORT,
-  '| bot preenche fila apos', BOT_FILL_MS / 1000 + 's'));
-// Render manda SIGTERM no deploy/sono: encerra sem deixar partida pendurada
+server.listen(PORT, '0.0.0.0', () => console.log('Futebol X1 servidor (salas) na porta', PORT));
+// Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {
-  for (const m of matches) m.destroy();
+  for (const room of rooms.values()) if (room.match) room.match.destroy();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
 });
