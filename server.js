@@ -1049,13 +1049,36 @@ function achievementMet(id, p) {
 // ---------- v2.04: carteira, skins, missoes, diaria ----------
 // Economia separada do ranking: moedas/diamantes NAO compram
 // pontos/patente. Skins sao cosmeticas (cliente desenha as 5).
-const MIN_CLIENT_VERSION = 204;
+const MIN_CLIENT_VERSION = 206;
 const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
   5 * 60 * 1000); // env so p/ teste/ajuste operacional
 const START_COINS = 340, START_DIAMONDS = 20;
+// v2.06: 30 skins so diamantes + 10 so ouro + Mestre fora de
+// venda. Ids legados preservados (neon/ouro/fogo/branco/
+// listras): quem ja tinha continua tendo, sem tirar nada.
 const SKIN_CATALOG = {
-  neon: { coins: 0 }, branco: { coins: 300 }, listras: { coins: 600 },
-  ouro: { diamonds: 15 }, fogo: { diamonds: 30 },
+  // diamantes (Epica/Lendaria)
+  fogo: { diamonds: 120 }, fenix: { diamonds: 110 },
+  buraco: { diamonds: 130 }, tita: { diamonds: 100 },
+  deus: { diamonds: 105 }, celestial: { diamonds: 115 },
+  veneno: { diamonds: 95 }, galaxia: { diamonds: 55 },
+  lava: { diamonds: 50 }, cristal: { diamonds: 90 },
+  ouro: { diamonds: 85 }, platina: { diamonds: 60 },
+  neon: { diamonds: 25 }, neonrosa: { diamonds: 30 },
+  neonverde: { diamonds: 30 }, samurai: { diamonds: 45 },
+  pirata: { diamonds: 40 }, robo: { diamonds: 48 },
+  caveira: { diamonds: 95 }, lobo: { diamonds: 42 },
+  tigre: { diamonds: 46 }, aguia: { diamonds: 44 },
+  tubarao: { diamonds: 52 }, farao: { diamonds: 100 },
+  viking: { diamonds: 47 }, ninja: { diamonds: 43 },
+  mago: { diamonds: 54 }, cavaleiro: { diamonds: 98 },
+  sol: { diamonds: 38 }, eclipse: { diamonds: 150 },
+  // ouro/moedas (Comum/Rara)
+  classicoazul: { coins: 200 }, classicovm: { coins: 200 },
+  listras: { coins: 600 }, branco: { coins: 300 },
+  brasil: { coins: 800 }, argentina: { coins: 750 },
+  preto: { coins: 350 }, verde: { coins: 300 },
+  laranja: { coins: 900 }, roxo: { coins: 450 },
   mestre: { master: true }, // exclusiva: so ao alcancar 2020 pts
 };
 const MISSION_DEFS = [
@@ -1213,7 +1236,8 @@ function normalizePlayer(p) {
   p.diamonds = nonNegInt(p.diamonds, START_DIAMONDS);
   p.skinsOwned = Array.isArray(p.skinsOwned)
     ? [...new Set(p.skinsOwned.filter(s => SKIN_CATALOG[s]))] : [];
-  if (!p.skinsOwned.includes('neon')) p.skinsOwned.unshift('neon');
+  for (const st of ['classicoazul', 'neon'])
+    if (!p.skinsOwned.includes(st)) p.skinsOwned.unshift(st);
   if ((p.points||0) >= 2020 && !p.skinsOwned.includes('mestre'))
     p.skinsOwned.push('mestre'); // exclusiva de Mestre, permanente
   if (!p.skinsOwned.includes(p.equippedSkin)) p.equippedSkin = 'neon';
@@ -1292,7 +1316,7 @@ function createAccount(name, google) {
     stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
     achievements: {}, history: [], evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
-    skinsOwned: ['neon'], equippedSkin: 'neon',
+    skinsOwned: ['neon', 'classicoazul'], equippedSkin: 'neon',
     friends: [], blocked: [],
     missions: freshMissions(dayKey(now)),
     daily: { lastDay: '', streak: 0 },
@@ -1499,7 +1523,8 @@ function applyRankedMatch(matchId) {
     // idempotente (status applied barra reprocessar), 1x so.
     // Vitoria +50, empate +20, derrota +10 coins.
     const coinsEarned = result === 'win' ? 50 : result === 'draw' ? 20 : 10;
-    p.coins += coinsEarned;
+    const diamondsEarned = result === 'win' ? 2 : result === 'draw' ? 1 : 0;
+    p.coins += coinsEarned; p.diamonds += diamondsEarned;
     const mis = ensureMissionDay(p); // dia da aplicacao (SP)
     mis.play += 1;
     if (result === 'win') mis.win += 1;
@@ -1523,7 +1548,7 @@ function applyRankedMatch(matchId) {
       }
     }
     results.push({ player: p, result, before, after, delta, unlocked,
-      coinsEarned,
+      coinsEarned, diamondsEarned,
       rankBefore: rankNameFor(before), rankAfter: rankNameFor(after),
       promoted: rankIdxFor(after) > rankIdxFor(before),
       demoted: rankIdxFor(after) < rankIdxFor(before),
@@ -1540,7 +1565,8 @@ function applyRankedMatch(matchId) {
       before: r.before, after: r.after, rankBefore: r.rankBefore,
       rankAfter: r.rankAfter, promoted: r.promoted, demoted: r.demoted,
       achievements: r.unlocked, position: positionOf(r.player.id),
-      coinsEarned: r.coinsEarned, coins: r.player.coins, // v2.04
+      coinsEarned: r.coinsEarned, coins: r.player.coins,
+      diamondsEarned: r.diamondsEarned, diamonds: r.player.diamonds, // v2.06
       reason: rec.reason, oppName: r.oppName };
     const client = findClientByAccount(r.player.id);
     if (client) wsSend(client.socket, notice);
@@ -2238,7 +2264,7 @@ function handleRankMessage(client, msg) {
       const streak = player.daily.lastDay === prevDayKey(today)
         ? player.daily.streak + 1 : 1;
       const coins = 50 + 10 * Math.min(streak, 7);
-      const diamonds = streak % 7 === 0 ? 5 : 0;
+      const diamonds = 2 + (streak % 7 === 0 ? 5 : 0);
       player.coins += coins;
       player.diamonds += diamonds;
       player.daily = { lastDay: today, streak };

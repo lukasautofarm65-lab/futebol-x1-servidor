@@ -165,7 +165,7 @@ async function authSeeded(port, id, token, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name, playerId: id, token,
-           clientVersion: clientVersion == null ? 204 : clientVersion });
+           clientVersion: clientVersion == null ? 206 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -175,7 +175,7 @@ async function authNew(port, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name,
-           clientVersion: clientVersion == null ? 204 : clientVersion });
+           clientVersion: clientVersion == null ? 206 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth nova falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -202,7 +202,7 @@ function unitTests() {
   const db = srv.rankedDb();
   const pa = db.players.p_unit_a, pb = db.players.p_unit_b;
   check('migracao+economia: vencedor 340+50=390 coins, 20 diamonds',
-    pa.coins === 390 && pa.diamonds === 20, pa.coins + '/' + pa.diamonds);
+    pa.coins === 390 && pa.diamonds === 22, pa.coins + '/' + pa.diamonds);
   check('economia: perdedor 340+10=350 coins', pb.coins === 350, String(pb.coins));
   check('missoes: vencedor play1/win1/goals3, perdedor play1/win0/goals1',
     pa.missions.play === 1 && pa.missions.win === 1 && pa.missions.goals === 3 &&
@@ -211,17 +211,20 @@ function unitTests() {
   check('pontos intactos: +30/-30 piso 0', pa.points === 30 && pb.points === 0);
   const pc = db.players.p_unit_c, pd = db.players.p_unit_d;
   check('empate: +20 coins p/ cada, 0 pontos, missao play1 sem win',
-    pc.coins === 360 && pd.coins === 360 && pc.points === 0 && pd.points === 0 &&
+    pc.coins === 360 && pd.coins === 360 && pc.diamonds === 21 && pd.diamonds === 21 && pc.points === 0 && pd.points === 0 &&
     pc.missions.play === 1 && pc.missions.win === 0 && pc.missions.goals === 2);
   const again = srv.applyRankedMatch('m_unit');
   check('reprocessar mesmo matchId = no-op (economia 1x so)',
     again === false && pa.coins === 390 && pb.coins === 350 &&
     pa.missions.play === 1 && pa.points === 30);
-  check('MIN_CLIENT_VERSION=204 e catalogo de skins',
-    srv.MIN_CLIENT_VERSION === 204 &&
-    srv.SKIN_CATALOG.neon.coins === 0 && srv.SKIN_CATALOG.branco.coins === 300 &&
-    srv.SKIN_CATALOG.listras.coins === 600 && srv.SKIN_CATALOG.ouro.diamonds === 15 &&
-    srv.SKIN_CATALOG.fogo.diamonds === 30);
+  const catVals = Object.values(srv.SKIN_CATALOG);
+  check('MIN_CLIENT_VERSION=206 e catalogo 30 diamantes+10 ouro+Mestre',
+    srv.MIN_CLIENT_VERSION === 206 &&
+    catVals.filter(c => c.diamonds).length === 30 &&
+    catVals.filter(c => c.coins).length === 10 &&
+    srv.SKIN_CATALOG.branco.coins === 300 &&
+    srv.SKIN_CATALOG.listras.coins === 600 &&
+    srv.SKIN_CATALOG.mestre.master === true);
   check('moderacao: palavroes/leet/separado rejeitados',
     srv.validateRankName('caralho') === null &&
     srv.validateRankName('p.u.t.a') === null &&
@@ -256,8 +259,8 @@ async function integrationTests() {
     // --- health + /termos ---
     const health = JSON.parse((await httpGet(port, '/health')).body);
     check('health: online e minClientVersion',
-      health.online === 0 && health.minClientVersion === 204 &&
-      health.ranked.minClientVersion === 204, JSON.stringify(health));
+      health.online === 0 && health.minClientVersion === 206 &&
+      health.ranked.minClientVersion === 206, JSON.stringify(health));
     const termos = await httpGet(port, '/termos');
     check('GET /termos 200 com conteudo',
       termos.status === 200 && termos.body.includes('Termos de Uso'));
@@ -270,7 +273,7 @@ async function integrationTests() {
     const mp = mig.auth.profile;
     check('migracao: coins340 diamonds20 skins[neon] equipada neon',
       mp.coins === 340 && mp.diamonds === 20 &&
-      JSON.stringify(mp.skinsOwned) === '["neon"]' && mp.equippedSkin === 'neon');
+      mp.skinsOwned.includes("neon") && mp.skinsOwned.includes("classicoazul") && mp.equippedSkin === 'neon');
     check('profile: friendCode=id, online>=1, event null, daily canClaim',
       mp.friendCode === 'p_mig' && mp.online >= 1 && mp.event === null &&
       mp.daily.canClaim === true && mp.daily.streak === 0);
@@ -278,7 +281,7 @@ async function integrationTests() {
       mp.missions.day === todaySP && mp.missions.play === 0 &&
       mp.missions.list.length === 3 &&
       mp.missions.list[0].id === 'play1' && mp.missions.list[2].id === 'goals3');
-    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 204);
+    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 206);
 
     // --- rank_wallet exige auth ---
     const anon = new Client(port, 'Anon'); await anon.connect(); clients.push(anon);
@@ -293,7 +296,7 @@ async function integrationTests() {
     const daily1 = await ask(mig, { t: 'rank_daily_claim' }, isWalletOrError);
     check('diaria dia 1: streak1, +60 coins (340->400)',
       daily1.t === 'rank_wallet' && daily1.reward.streak === 1 &&
-      daily1.reward.coins === 60 && daily1.reward.diamonds === 0 &&
+      daily1.reward.coins === 60 && daily1.reward.diamonds === 2 &&
       daily1.profile.coins === 400 && daily1.profile.daily.canClaim === false,
       JSON.stringify(daily1.reward));
     const daily2 = await ask(mig, { t: 'rank_daily_claim' }, isWalletOrError);
@@ -309,8 +312,8 @@ async function integrationTests() {
     const daily7 = await ask(streaky, { t: 'rank_daily_claim' }, isWalletOrError);
     check('diaria streak 6->7: +120 coins e +5 diamonds',
       daily7.reward && daily7.reward.streak === 7 &&
-      daily7.reward.coins === 120 && daily7.reward.diamonds === 5 &&
-      daily7.profile.coins === 460 && daily7.profile.diamonds === 25,
+      daily7.reward.coins === 120 && daily7.reward.diamonds === 7 &&
+      daily7.profile.coins === 460 && daily7.profile.diamonds === 27,
       JSON.stringify(daily7.reward));
 
     // --- missao goals3 ja com progresso (seed) ---
@@ -339,13 +342,13 @@ async function integrationTests() {
     r = await ask(skin, { t: 'rank_buy_skin', skin: 'branco' }, isWalletOrError);
     check('comprar de novo = skin_owned',
       r.t === 'rank_error' && r.code === 'skin_owned');
-    r = await ask(skin, { t: 'rank_buy_skin', skin: 'ouro' }, isWalletOrError);
-    check('comprar ouro (15 diamonds): debita e equipa',
-      r.t === 'rank_wallet' && r.profile.diamonds === 5 &&
-      r.profile.equippedSkin === 'ouro');
-    r = await ask(skin, { t: 'rank_buy_skin', skin: 'fogo' }, isWalletOrError);
-    check('comprar fogo (30) com 5 diamonds = insufficient',
-      r.t === 'rank_error' && r.code === 'insufficient');
+    r = await ask(skin, { t: 'rank_buy_skin', skin: 'eclipse' }, isWalletOrError);
+    check('comprar eclipse (150) com 20 diamonds = insufficient',
+      r.t === 'rank_error' && r.code === 'insufficient' &&
+      r.profile === undefined);
+    r = await ask(skin, { t: 'rank_buy_skin', skin: 'mestre' }, isWalletOrError);
+    check('comprar mestre = skin_master_only (fora de venda)',
+      r.t === 'rank_error' && r.code === 'skin_master_only');
     r = await ask(skin, { t: 'rank_buy_skin', skin: 'inexistente' }, isWalletOrError);
     check('skin fora do catalogo = skin_unknown',
       r.t === 'rank_error' && r.code === 'skin_unknown');
