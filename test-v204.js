@@ -165,7 +165,7 @@ async function authSeeded(port, id, token, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name, playerId: id, token,
-           clientVersion: clientVersion == null ? 206 : clientVersion });
+           clientVersion: clientVersion == null ? 211 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -175,7 +175,7 @@ async function authNew(port, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name,
-           clientVersion: clientVersion == null ? 206 : clientVersion });
+           clientVersion: clientVersion == null ? 211 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth nova falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -218,9 +218,9 @@ function unitTests() {
     again === false && pa.coins === 390 && pb.coins === 350 &&
     pa.missions.play === 1 && pa.points === 30);
   const catVals = Object.values(srv.SKIN_CATALOG);
-  check('MIN_CLIENT_VERSION=206 e catalogo 30 diamantes+10 ouro+Mestre',
-    srv.MIN_CLIENT_VERSION === 206 &&
-    catVals.filter(c => c.diamonds).length === 30 &&
+  check('MIN_CLIENT_VERSION=211 e catalogo 31 diamantes+10 ouro+Mestre+conquistas',
+    srv.MIN_CLIENT_VERSION === 211 &&
+    catVals.filter(c => c.diamonds).length === 31 &&
     catVals.filter(c => c.coins).length === 10 &&
     srv.SKIN_CATALOG.branco.coins === 300 &&
     srv.SKIN_CATALOG.listras.coins === 600 &&
@@ -259,8 +259,8 @@ async function integrationTests() {
     // --- health + /termos ---
     const health = JSON.parse((await httpGet(port, '/health')).body);
     check('health: online e minClientVersion',
-      health.online === 0 && health.minClientVersion === 206 &&
-      health.ranked.minClientVersion === 206, JSON.stringify(health));
+      health.online === 0 && health.minClientVersion === 211 &&
+      health.ranked.minClientVersion === 211, JSON.stringify(health));
     const termos = await httpGet(port, '/termos');
     check('GET /termos 200 com conteudo',
       termos.status === 200 && termos.body.includes('Termos de Uso'));
@@ -281,7 +281,7 @@ async function integrationTests() {
       mp.missions.day === todaySP && mp.missions.play === 0 &&
       mp.missions.list.length === 3 &&
       mp.missions.list[0].id === 'play1' && mp.missions.list[2].id === 'goals3');
-    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 206);
+    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 211);
 
     // --- rank_wallet exige auth ---
     const anon = new Client(port, 'Anon'); await anon.connect(); clients.push(anon);
@@ -335,8 +335,8 @@ async function integrationTests() {
     check('comprar listras (600) com 340 = insufficient',
       r.t === 'rank_error' && r.code === 'insufficient');
     r = await ask(skin, { t: 'rank_buy_skin', skin: 'branco' }, isWalletOrError);
-    check('comprar branco (300): debita e equipa',
-      r.t === 'rank_wallet' && r.profile.coins === 40 &&
+    check('comprar branco: debita (oferta se for o dia) + cashback 1a compra e equipa',
+      r.t === 'rank_wallet' && r.profile.coins === 340 - r.pricePaid + r.cashback &&
       r.profile.equippedSkin === 'branco' &&
       r.profile.skinsOwned.includes('branco'));
     r = await ask(skin, { t: 'rank_buy_skin', skin: 'branco' }, isWalletOrError);

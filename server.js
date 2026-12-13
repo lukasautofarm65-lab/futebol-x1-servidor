@@ -75,6 +75,14 @@
 // Amizade NAO e mutua: adicionar poe so na lista de quem
 // adicionou. Dia das missoes/diaria = America/Sao_Paulo
 // (Intl; fallback UTC-3 fixo, equivalente sem horario de verao).
+// v2.11 LOJA (so servidor): 6 skins de conquista (nao
+// compraveis, concessao automatica permanente) + 1 limitada
+// de temporada (temporada_solsticio, 120 diamantes ate
+// 2027-01-31T23:59:59-03:00), oferta do dia deterministica
+// (-30%), cashback de 1a compra do dia em coins, presente de
+// skin de diamantes p/ amigo (rank_gift_skin, idempotente
+// por reqId) e conjuntos/titulos cosmeticos em profile.shop.
+// MIN_CLIENT_VERSION=211 p/ fila (auth antigo segue ok).
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -1049,7 +1057,7 @@ function achievementMet(id, p) {
 // ---------- v2.04: carteira, skins, missoes, diaria ----------
 // Economia separada do ranking: moedas/diamantes NAO compram
 // pontos/patente. Skins sao cosmeticas (cliente desenha as 5).
-const MIN_CLIENT_VERSION = 206;
+const MIN_CLIENT_VERSION = 211; // v2.11 loja (era 206 na v2.06)
 const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
   5 * 60 * 1000); // env so p/ teste/ajuste operacional
 const START_COINS = 340, START_DIAMONDS = 20;
@@ -1080,7 +1088,158 @@ const SKIN_CATALOG = {
   preto: { coins: 350 }, verde: { coins: 300 },
   laranja: { coins: 900 }, roxo: { coins: 450 },
   mestre: { master: true }, // exclusiva: so ao alcancar 2020 pts
+  // v2.11 conquista: NAO compraveis, concessao automatica
+  // permanente ao bater a meta (ver ACHIEVEMENT_SKINS)
+  conq_vitorias: { achievement: true },
+  conq_gols: { achievement: true },
+  conq_ouro: { achievement: true },
+  conq_diamante: { achievement: true },
+  conq_sequencia: { achievement: true },
+  conq_partidas: { achievement: true },
+  // v2.11 limitada de temporada: compravel so ate o prazo;
+  // depois bloqueia a compra, posse/equipar seguem valendo
+  temporada_solsticio: { diamonds: 120, seasonal: true },
 };
+// ---------- v2.11: loja (oferta/cashback/presente/conjuntos) ----------
+const SEASONAL_SKIN = 'temporada_solsticio';
+// Prazo oficial da limitada; env so p/ teste/ajuste operacional
+// (padrao e sempre a data do contrato).
+const SEASONAL_ENDS_AT = process.env.SHOP_SEASONAL_ENDS_AT ||
+  '2027-01-31T23:59:59-03:00';
+const SEASONAL_ENDS_MS = Date.parse(SEASONAL_ENDS_AT);
+const OFFER_DISCOUNT_PCT = 30;
+// Metas das skins de conquista (stats reais da conta:
+// w/gf/points/bestStreak/partidas=w+d+l). Progresso exibido
+// e limitado a meta em profile.shop.achievementSkins.
+const ACHIEVEMENT_SKINS = [
+  { skin: 'conq_vitorias', target: 10,
+    label: 'Vença 10 partidas ranqueadas',
+    progress: p => p.stats.w },
+  { skin: 'conq_gols', target: 50,
+    label: 'Marque 50 gols em partidas ranqueadas',
+    progress: p => p.stats.gf },
+  { skin: 'conq_ouro', target: 420,
+    label: 'Alcance 420 pontos (patente Ouro)',
+    progress: p => p.points },
+  { skin: 'conq_diamante', target: 1020,
+    label: 'Alcance 1.020 pontos (patente Diamante)',
+    progress: p => p.points },
+  { skin: 'conq_sequencia', target: 5,
+    label: 'Vença 5 partidas ranqueadas seguidas',
+    progress: p => p.stats.bestStreak },
+  { skin: 'conq_partidas', target: 25,
+    label: 'Jogue 25 partidas ranqueadas',
+    progress: p => p.stats.w + p.stats.d + p.stats.l },
+];
+// Conjuntos cosmeticos: possuir TODAS as skins do conjunto
+// desbloqueia o titulo (so exibicao, sem vantagem).
+const SKIN_SETS = [
+  { id: 'fogo', name: 'Conjunto Fogo', title: 'Coração de Fogo',
+    skins: ['fogo', 'lava', 'fenix', 'sol'] },
+  { id: 'gelo', name: 'Conjunto Gelo', title: 'Sangue Frio',
+    skins: ['cristal', 'branco', 'platina'] },
+  { id: 'galaxia', name: 'Conjunto Galáxia',
+    title: 'Viajante das Estrelas',
+    skins: ['galaxia', 'buraco', 'eclipse', 'celestial'] },
+  { id: 'realeza', name: 'Conjunto Realeza',
+    title: 'Majestade da Arena',
+    skins: ['ouro', 'farao', 'cavaleiro', 'mestre'] },
+];
+// Concessao automatica e idempotente das skins de conquista
+// (permanente: nunca remove, mesmo se os pontos cairem).
+// Chamada na normalizacao (boot/auth), no profileOf e apos
+// partida processada; como deriva de stats/pontos persistidos,
+// re-concede sozinha apos restart mesmo sem save intermediario.
+function grantAchievementSkins(player) {
+  const granted = [];
+  for (const def of ACHIEVEMENT_SKINS) {
+    if (!player.skinsOwned.includes(def.skin) &&
+        def.progress(player) >= def.target) {
+      player.skinsOwned.push(def.skin);
+      granted.push(def.skin);
+    }
+  }
+  return granted;
+}
+// Oferta do dia: rotacao deterministica pela data civil
+// America/Sao_Paulo (dayKey) entre as skins compraveis de
+// diamantes/coins, excluindo mestre/conquista/limitada e as
+// iniciais neon/classicoazul (toda conta ja as possui, oferta
+// delas seria incomprável). Ordem = ordem do catalogo
+// (estavel entre restarts).
+const OFFER_SKINS = Object.keys(SKIN_CATALOG).filter(id => {
+  const c = SKIN_CATALOG[id];
+  return (c.coins || c.diamonds) && !c.master &&
+    !c.achievement && !c.seasonal &&
+    id !== 'neon' && id !== 'classicoazul';
+});
+function dailyOffer(at) {
+  const day = dayKey(at); // YYYY-MM-DD em SP
+  const dayNum = Math.floor(Date.parse(day + 'T12:00:00Z') / 86400000);
+  const skin = OFFER_SKINS[((dayNum % OFFER_SKINS.length) +
+    OFFER_SKINS.length) % OFFER_SKINS.length];
+  const cost = SKIN_CATALOG[skin];
+  const currency = cost.diamonds ? 'diamonds' : 'coins';
+  const basePrice = cost[currency];
+  return { skin, currency, basePrice,
+    // -30% arredondado p/ baixo, minimo 1
+    price: Math.max(1, Math.floor(basePrice *
+      (100 - OFFER_DISCOUNT_PCT) / 100)),
+    discountPct: OFFER_DISCOUNT_PCT,
+    endsAt: day + 'T23:59:59-03:00' }; // fim do dia SP (UTC-3)
+}
+// Preco efetivo de compra hoje: oferta cobra com desconto,
+// demais preco base (precos base do catalogo preservados).
+function priceForSkin(skin, at) {
+  const cost = SKIN_CATALOG[skin];
+  if (!cost || cost.master || cost.achievement) return null;
+  const currency = cost.diamonds ? 'diamonds' : 'coins';
+  const basePrice = cost[currency];
+  const offer = dailyOffer(at);
+  const isOffer = offer.skin === skin;
+  return { currency, basePrice, isOffer,
+    price: isOffer ? offer.price : basePrice,
+    discountPct: isOffer ? OFFER_DISCOUNT_PCT : 0 };
+}
+const seasonalAvailable = at =>
+  (at == null ? Date.now() : at) <= SEASONAL_ENDS_MS;
+// Cashback da 1a compra do dia (sempre em coins/ouro):
+// pagou coins -> 20% em coins (piso); pagou diamantes ->
+// 5 coins por diamante pago (equivalente simples adotado:
+// ex. 25 diamantes -> 125 coins). Uma vez/dia SP, registrado
+// em rankedDb.shopAudit; presente NAO gera nem consome.
+function cashbackCoinsFor(currency, pricePaid) {
+  return currency === 'diamonds'
+    ? pricePaid * 5 : Math.floor(pricePaid * 0.2);
+}
+function shopView(player, at) {
+  const t = at == null ? Date.now() : at;
+  const sets = SKIN_SETS.map(set => {
+    const owned = set.skins.filter(s =>
+      player.skinsOwned.includes(s)).length;
+    return { id: set.id, name: set.name, title: set.title,
+      owned, total: set.skins.length,
+      complete: owned === set.skins.length,
+      skins: set.skins.slice() };
+  });
+  return {
+    offer: dailyOffer(t),
+    seasonal: { skin: SEASONAL_SKIN, endsAt: SEASONAL_ENDS_AT,
+      available: seasonalAvailable(t),
+      currency: 'diamonds',
+      price: SKIN_CATALOG[SEASONAL_SKIN].diamonds,
+      owned: player.skinsOwned.includes(SEASONAL_SKIN) },
+    firstPurchaseBonusAvailable:
+      (player.shopState || {}).lastFirstPurchaseDay !== dayKey(t),
+    titles: sets.filter(s => s.complete).map(s => s.title),
+    sets,
+    achievementSkins: ACHIEVEMENT_SKINS.map(def => ({
+      skin: def.skin,
+      owned: player.skinsOwned.includes(def.skin),
+      progress: Math.min(def.progress(player), def.target),
+      target: def.target, label: def.label })),
+  };
+}
 const MISSION_DEFS = [
   { id: 'play1', key: 'play', target: 1, reward: { coins: 40, diamonds: 0 },
     desc: 'Jogue 1 partida ranqueada' },
@@ -1213,7 +1372,7 @@ function newRecoveryCode() {
 }
 function emptyRankedDb() {
   return { players: {}, matches: {}, audit: [], reports: [], flags: [],
-           pendingNotices: {} };
+           pendingNotices: {}, shopAudit: [] }; // v2.11 loja
 }
 function normalizePlayer(p) {
   p.stats = Object.assign({ w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0,
@@ -1240,7 +1399,26 @@ function normalizePlayer(p) {
     if (!p.skinsOwned.includes(st)) p.skinsOwned.unshift(st);
   if ((p.points||0) >= 2020 && !p.skinsOwned.includes('mestre'))
     p.skinsOwned.push('mestre'); // exclusiva de Mestre, permanente
+  grantAchievementSkins(p); // v2.11: conquista ja batida concede
   if (!p.skinsOwned.includes(p.equippedSkin)) p.equippedSkin = 'neon';
+  // v2.11 estado da loja: dia do ultimo cashback de 1a compra
+  // + presentes ja processados (idempotencia por reqId)
+  const ss = (p.shopState && typeof p.shopState === 'object')
+    ? p.shopState : {};
+  const giftReqs = {};
+  if (ss.giftReqs && typeof ss.giftReqs === 'object')
+    for (const [reqId, g] of Object.entries(ss.giftReqs))
+      if (g && typeof g === 'object' && SKIN_CATALOG[g.skin] &&
+          typeof g.friendId === 'string')
+        giftReqs[String(reqId).slice(0, 64)] = {
+          skin: g.skin, friendId: g.friendId,
+          pricePaid: nonNegInt(g.pricePaid, 0),
+          at: Number.isFinite(g.at) ? g.at : 0 };
+  p.shopState = {
+    lastFirstPurchaseDay: typeof ss.lastFirstPurchaseDay === 'string'
+      ? ss.lastFirstPurchaseDay : '',
+    giftReqs };
+
   const idList = v => Array.isArray(v)
     ? [...new Set(v.filter(x => typeof x === 'string' && x && x !== p.id))]
     : [];
@@ -1270,6 +1448,7 @@ function loadRankedDb() {
       const db = JSON.parse(raw);
       if (!db || typeof db.players !== 'object' || !db.players) throw new Error('formato');
       const out = Object.assign(emptyRankedDb(), db);
+      if (!Array.isArray(out.shopAudit)) out.shopAudit = []; // v2.11
       for (const id of Object.keys(out.players)) normalizePlayer(out.players[id]);
       if (file !== RANKED_DATA_FILE)
         console.log('ranqueado: arquivo principal ilegivel, recuperado de', file);
@@ -1364,6 +1543,7 @@ function isOnline(accountId) {
   return false;
 }
 function profileOf(player) {
+  grantAchievementSkins(player); // v2.11 idempotente (auth/perfil)
   const idx = rankIdxFor(player.points);
   const next = RANKS[idx + 1] || null;
   const s = player.stats;
@@ -1396,6 +1576,7 @@ function profileOf(player) {
     daily: { streak: player.daily.streak,
              lastDay: player.daily.lastDay,
              canClaim: player.daily.lastDay !== dayKey() },
+    shop: shopView(player), // v2.11 (campo novo; cliente antigo ignora)
     event: null, // sem evento real ativo (nao inventar)
   };
 }
@@ -1531,6 +1712,7 @@ function applyRankedMatch(matchId) {
     mis.goals += rec.score[i];
     s.gf += rec.score[i]; s.ga += rec.score[1 - i];
     s.peakPoints = Math.max(s.peakPoints, after);
+    grantAchievementSkins(p); // v2.11: meta batida na partida
     p.history.push({ matchId, oppId: opp.id,
       oppName: (rec.namesAtStart && rec.namesAtStart[1 - i]) || opp.name,
       oppRankName: (rec.ranksAtStart && rec.ranksAtStart[1 - i]) || rankNameFor(opp.points),
@@ -2060,8 +2242,9 @@ function sendAuthOk(client, player, extra) {
   }
 }
 // ---------- v2.04: carteira / social ----------
-function sendWallet(client, player, reward) {
-  const out = { t: 'rank_wallet', profile: profileOf(player) };
+function sendWallet(client, player, reward, extra) {
+  const out = Object.assign({ t: 'rank_wallet',
+    profile: profileOf(player) }, extra || {});
   if (reward) out.reward = reward;
   wsSend(client.socket, out);
 }
@@ -2291,7 +2474,7 @@ function handleRankMessage(client, msg) {
       return sendWallet(client, player,
         { coins: def.reward.coins, diamonds: def.reward.diamonds });
     }
-    case 'rank_buy_skin': { // v2.04 (compra ja equipa)
+    case 'rank_buy_skin': { // v2.04 (compra ja equipa) + v2.11 loja
       const player = requirePlayer(client);
       if (!player) return;
       const skin = String(msg.skin || '');
@@ -2301,20 +2484,120 @@ function handleRankMessage(client, msg) {
       if (cost.master)
         return rankError(client, 'skin_master_only',
           'Essa skin é exclusiva de quem alcança Mestre (2.020 pts).');
+      if (cost.achievement) { // v2.11: conquista nao se compra
+        const def = ACHIEVEMENT_SKINS.find(d => d.skin === skin);
+        return rankError(client, 'skin_achievement_only',
+          'Essa skin é de conquista e não está à venda: ' +
+          (def ? def.label + '.' : 'complete a conquista para ganhar.'));
+      }
       if (player.skinsOwned.includes(skin))
         return rankError(client, 'skin_owned', 'Você já tem essa skin.');
-      if (cost.coins && player.coins < cost.coins)
+      if (cost.seasonal && !seasonalAvailable())
+        return rankError(client, 'skin_seasonal_expired',
+          'Essa skin de temporada saiu da loja em 31/01/2027 ' +
+          'e não pode mais ser comprada.');
+      // v2.11: skin da oferta do dia cobra com -30%; demais, base
+      const priced = priceForSkin(skin);
+      if (player[priced.currency] < priced.price)
         return rankError(client, 'insufficient',
-          'Moedas insuficientes para essa skin.');
-      if (cost.diamonds && player.diamonds < cost.diamonds)
-        return rankError(client, 'insufficient',
-          'Diamantes insuficientes para essa skin.');
-      if (cost.coins) player.coins -= cost.coins;
-      if (cost.diamonds) player.diamonds -= cost.diamonds;
+          priced.currency === 'diamonds'
+            ? 'Diamantes insuficientes para essa skin.'
+            : 'Moedas insuficientes para essa skin.');
+      player[priced.currency] -= priced.price;
       player.skinsOwned.push(skin);
       player.equippedSkin = skin;
+      // v2.11 cashback da 1a compra do dia (SP), 1x/dia, em coins
+      const today = dayKey();
+      let cashback = 0, firstPurchaseBonus = false;
+      if (player.shopState.lastFirstPurchaseDay !== today) {
+        firstPurchaseBonus = true;
+        cashback = cashbackCoinsFor(priced.currency, priced.price);
+        player.coins += cashback;
+        player.shopState.lastFirstPurchaseDay = today;
+      }
+      rankedDb.shopAudit.push({ type: 'purchase',
+        playerId: player.id, skin, currency: priced.currency,
+        basePrice: priced.basePrice, pricePaid: priced.price,
+        discountPct: priced.discountPct, cashbackCoins: cashback,
+        firstPurchaseBonus, day: today, at: Date.now() });
       saveRankedDb();
-      return sendWallet(client, player);
+      return sendWallet(client, player, null, {
+        // info da compra (campos novos; cliente antigo ignora)
+        skin, currency: priced.currency, pricePaid: priced.price,
+        cashback, // coins creditados (0 se nao era a 1a do dia)
+        purchase: { skin, currency: priced.currency,
+          basePrice: priced.basePrice, pricePaid: priced.price,
+          discountPct: priced.discountPct, cashbackCoins: cashback,
+          firstPurchaseBonus } });
+    }
+    case 'rank_gift_skin': { // v2.11 presente p/ amigo
+      const player = requirePlayer(client);
+      if (!player) return;
+      const skin = String(msg.skin || '');
+      const friendId = String(msg.friendId || '');
+      const reqId = String(msg.reqId || '').slice(0, 64);
+      if (!reqId)
+        return rankError(client, 'invalid_req',
+          'Presente sem código de confirmação (reqId). Tente de novo.');
+      // idempotencia: mesmo reqId do mesmo presenteador nao
+      // debita de novo; responde o resultado ja processado
+      const done = player.shopState.giftReqs[reqId];
+      if (done)
+        return wsSend(client.socket, { t: 'rank_gift_ok',
+          duplicate: true, reqId, skin: done.skin,
+          friendId: done.friendId, pricePaid: done.pricePaid,
+          currency: 'diamonds', profile: profileOf(player) });
+      const cost = SKIN_CATALOG[skin];
+      if (!cost)
+        return rankError(client, 'skin_unknown', 'Skin desconhecida.');
+      if (cost.master || cost.achievement || !cost.diamonds)
+        return rankError(client, 'skin_not_giftable',
+          'Só skins de diamantes podem ser presenteadas ' +
+          '(conquista, Mestre e skins de moedas não podem).');
+      if (cost.seasonal && !seasonalAvailable())
+        return rankError(client, 'skin_seasonal_expired',
+          'Essa skin de temporada saiu da loja em 31/01/2027 ' +
+          'e não pode mais ser presenteada.');
+      if (!player.friends.includes(friendId))
+        return rankError(client, 'not_friend',
+          'Esse jogador não está na sua lista de amigos.');
+      const friend = rankedDb.players[friendId];
+      if (!friend)
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      if (friend.skinsOwned.includes(skin))
+        return rankError(client, 'skin_owned',
+          'Seu amigo já tem essa skin.');
+      // presente cobra o preco base (sem desconto da oferta e
+      // sem cashback de 1a compra)
+      if (player.diamonds < cost.diamonds)
+        return rankError(client, 'insufficient',
+          'Diamantes insuficientes para presentear essa skin.');
+      player.diamonds -= cost.diamonds;
+      friend.skinsOwned.push(skin); // posse permanente; nao equipa
+      const at = Date.now();
+      player.shopState.giftReqs[reqId] = { skin, friendId,
+        pricePaid: cost.diamonds, at };
+      // mantem so os 100 reqIds mais recentes por presenteador
+      const reqIds = Object.keys(player.shopState.giftReqs);
+      if (reqIds.length > 100) {
+        reqIds.sort((a, b) => player.shopState.giftReqs[a].at -
+          player.shopState.giftReqs[b].at);
+        for (const old of reqIds.slice(0, reqIds.length - 100))
+          delete player.shopState.giftReqs[old];
+      }
+      rankedDb.shopAudit.push({ type: 'gift', fromId: player.id,
+        toId: friendId, skin, currency: 'diamonds',
+        pricePaid: cost.diamonds, reqId, at });
+      saveRankedDb();
+      const friendClient = findClientByAccount(friendId);
+      if (friendClient) // avisa o amigo online (cliente antigo ignora)
+        wsSend(friendClient.socket, { t: 'rank_gift_received',
+          skin, fromId: player.id, fromName: player.name,
+          profile: profileOf(friend) });
+      return wsSend(client.socket, { t: 'rank_gift_ok',
+        duplicate: false, reqId, skin, friendId,
+        pricePaid: cost.diamonds, currency: 'diamonds',
+        profile: profileOf(player) });
     }
     case 'rank_equip_skin': { // v2.04
       const player = requirePlayer(client);
@@ -3072,6 +3355,7 @@ server.on('upgrade', (req, socket) => {
       case 'rank_google_code': case 'rank_logout': // v2.02
       case 'rank_wallet': case 'rank_daily_claim': // v2.04
       case 'rank_mission_claim': case 'rank_buy_skin':
+      case 'rank_gift_skin': // v2.11
       case 'rank_equip_skin': case 'rank_friends':
       case 'rank_friend_add': case 'rank_friend_remove':
       case 'rank_block': case 'rank_unblock':
@@ -3111,6 +3395,10 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   MIN_CLIENT_VERSION, SKIN_CATALOG, MISSION_DEFS, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
+  // v2.11 loja (teste unitario)
+  ACHIEVEMENT_SKINS, SKIN_SETS, SEASONAL_SKIN, SEASONAL_ENDS_AT,
+  OFFER_SKINS, dailyOffer, priceForSkin, seasonalAvailable,
+  cashbackCoinsFor, grantAchievementSkins, shopView,
   rankedDb: () => rankedDb };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {

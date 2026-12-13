@@ -235,3 +235,16 @@ servidor nem expostos a outros jogadores.
 - Testes: test-v204 67/67, ranked 80/80, auditoria 17/17,
   salas 31/31, parede/offline TODOS OK, v175 6/6, stuck OK,
   sync sem NaN.
+- v2.06 loja: catalogo servidor 30 skins diamantes
+  (25-150) + 10 ouro (200-900) + Mestre master-only;
+  ids legados preservados, starter Neon+Classico Azul;
+  vitoria +2 diamantes, empate +1, diaria +2 (+5 no 7o);
+  MIN_CLIENT_VERSION=206. Commit e1c5674, Guara health ok.
+
+## v2.11 — Loja vitrine de coleção (2026-12-13)
+- Oferta do dia determinística (data SP, -30%), cashback 1ª compra/dia
+  (20% em ouro; 5 ouro/diamante), 6 skins de conquista não compráveis
+  (vitórias/gols/Ouro/Diamante/sequência/partidas), limitada
+  temporada_solsticio 120💎 até 31/01/2027, presente rank_gift_skin
+  idempotente por reqId, conjuntos/títulos cosméticos em profile.shop.
+- MIN_CLIENT_VERSION 211 (só fila). Teste test-shop-v211.js 49/49.
