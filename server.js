@@ -14,7 +14,8 @@
 // (direcao/forca/id monotonico), AIM_SLOW pelo segurar real,
 // fisica na mesma ordem do offline (jogadores+corpos+bola em
 // 4 sub-passos, collidePair com atrito), gol testado no
-// sub-passo com a boca do offline, anti-bola-parada do offline,
+// sub-passo com a boca do offline (anti-bola-parada do
+// offline removido na v1.76: bola parada andava sozinha),
 // input seq/kp/pp monotonicos, fantasma zerado na queda,
 // rate-limit, backpressure (estado pulado p/ cliente lento),
 // fragmentacao WS, retomada com placar/tempo/ack/contadores.
@@ -226,7 +227,6 @@ class Match {
     this.score = [0, 0];
     this.timeLeft = Number(process.env.MATCH_SECONDS || 180); this.goldenGoal = false; this.ended = false;
     this.onEnd = null;
-    this.stuckT = 0; this.stuckAnchor = null;
     this.tick = 0; this.squeezeT = 0;
     this.dead = false;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
@@ -410,18 +410,15 @@ class Match {
       if (this.squeezeT > 0.3) { this.squeezeT = 0;
         b.vy = (b.y < H / 2 ? -1 : 1) * 280; b.vx *= 0.3; }
     } else this.squeezeT = 0;
-    // v1.75: anti-bola-parada do offline (2,5s no mesmo lugar
-    // -> impulso p/ o centro), autoritativo no servidor
-    if (!this.stuckAnchor ||
-        Math.hypot(b.x - this.stuckAnchor.x, b.y - this.stuckAnchor.y) > 26) {
-      this.stuckAnchor = { x: b.x, y: b.y }; this.stuckT = 0;
-    }
-    this.stuckT += dt;
-    if (this.stuckT > 2.5) {
-      const dx = W / 2 - b.x, dy = H / 2 - b.y, d = Math.hypot(dx, dy);
-      if (d > 10) { b.vx = dx / d * 170; b.vy = dy / d * 170; }
-      this.stuckT = 0; this.stuckAnchor = null;
-    }
+    // v1.76: SEM anti-bola-parada no online. O impulso do
+    // offline (2,5s parada -> 170 p/ o centro, portado na
+    // v1.75) fazia a bola parada andar SOZINHA: rolava ~140px,
+    // passava do centro, parava e 2,5s depois voltava — o
+    // "lag" que o Lucas filmou. No online os dois jogadores
+    // alcancam a bola em qualquer lugar (grama de escape +
+    // alcance do chute), entao bola parada fica parada; a
+    // prensa entre os dois corpos continua resolvida pelo
+    // anti-prensa acima.
     const h = dt / 4;
     let goalScorer = -1;
     for (let sub = 0; sub < 4; sub++) {
@@ -460,7 +457,7 @@ class Match {
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
       if (this.goldenGoal) { this.endMatch('golden_goal'); return; }
       this.resetPositions();
-      this.stuckT = 0; this.stuckAnchor = null; this.squeezeT = 0;
+      this.squeezeT = 0;
       this.broadcastState(); // v1.73: meio de campo na hora, sem esperar o snapshot
       this._lastSnap = Date.now();
     }
