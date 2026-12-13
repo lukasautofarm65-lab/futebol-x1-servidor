@@ -17,12 +17,17 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 8080);
 const BOT_FILL_MS = Number(process.env.BOT_FILL_MS || 20000); // fila vazia -> bot
-const TICK_HZ = 60, SNAP_HZ = 30; // v1.62: broadcast 20->30Hz (fluidez)
+const TICK_HZ = 60, SNAP_HZ = 60; // v1.65: broadcast 30->60Hz (bola/rival sem degrau de 33ms; estado ~150B, CPU medida folgada)
 
 // Mesmas dimensoes/constantes-base do cliente v1.60 (assets/index.html)
 const W = 1060, H = 580, GOAL = 196, GOAL_DEPTH = 82;
 const PLAYER_R = 36, BALL_R = 17; // mesmos raios visuais do cliente (P.r/B.r)
 const PLAYER_MAX = 278, BALL_MAX = 830;
+// v1.65: mesmo modelo de velocidade do cliente offline
+const PLAYER_ACCEL = 11.0, PLAYER_BRAKE = 11.5, PLAYER_GRIP = 10.0,
+      PLAYER_REVERSE = 14.0, AIM_SLOW = 0.85, INPUT_DEADZONE = 0.1;
+const KICK_REACH = PLAYER_R + BALL_R + 18; // 71, igual ao offline
+const KICK_LATCH_MS = 300; // toque rapido nao se perde entre ticks
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
 const WALL_REST = 0.68;
 
@@ -90,7 +95,35 @@ function wsAttach(socket, onMessage, onClose) {
 // ---------- Partida ----------
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
-           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0 };
+           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0,
+           kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false };
+}
+// v1.65: velocidade igual ao offline (accel/freio/grip/reversao/mira)
+function stepPlayerVelocity(p, inp, dt) {
+  const m = Math.hypot(inp.x, inp.y);
+  let tx = 0, ty = 0;
+  if (m > INPUT_DEADZONE) {
+    const mag = Math.min(1, m);
+    const speed = PLAYER_MAX * ((inp.kick || inp.pass) ? AIM_SLOW : 1);
+    tx = inp.x / m * mag * speed; ty = inp.y / m * mag * speed;
+  }
+  const dvx = tx - p.vx, dvy = ty - p.vy, sp = Math.hypot(p.vx, p.vy);
+  if (sp < 1) {
+    const k = 1 - Math.exp(-PLAYER_ACCEL * dt);
+    p.vx += dvx * k; p.vy += dvy * k;
+  } else {
+    const ux = p.vx / sp, uy = p.vy / sp;
+    const par = dvx * ux + dvy * uy, perx = dvx - par * ux, pery = dvy - par * uy;
+    const targetAlong = tx * ux + ty * uy;
+    const ratePar = m <= INPUT_DEADZONE ? PLAYER_BRAKE
+      : (targetAlong < 0 ? PLAYER_REVERSE : (par >= 0 ? PLAYER_ACCEL : 7.5));
+    const kPar = 1 - Math.exp(-ratePar * dt), kPer = 1 - Math.exp(-PLAYER_GRIP * dt);
+    p.vx += par * ux * kPar + perx * kPer;
+    p.vy += par * uy * kPar + pery * kPer;
+  }
+  if (m <= INPUT_DEADZONE && Math.hypot(p.vx, p.vy) < 4) { p.vx = 0; p.vy = 0; }
+  const cap = PLAYER_MAX * 1.28, ns = Math.hypot(p.vx, p.vy);
+  if (ns > cap) { p.vx *= cap / ns; p.vy *= cap / ns; }
 }
 class Match {
   constructor(a, b) { // b pode ser null = bot
@@ -119,33 +152,39 @@ class Match {
     if (!this.clients[1]) this.botInput();
     for (let i = 0; i < 2; i++) {
       const p = this.players[i], inp = p.input;
-      const mag = Math.hypot(inp.x, inp.y);
-      const nx = mag > 1 ? inp.x / mag : inp.x, ny = mag > 1 ? inp.y / mag : inp.y;
-      // arranque rapido com inercia (aproximacao da fisica classica do cliente)
-      const k = 1 - Math.exp(-11 * dt);
-      p.vx += (nx * PLAYER_MAX - p.vx) * k;
-      p.vy += (ny * PLAYER_MAX - p.vy) * k;
+      stepPlayerVelocity(p, inp, dt);
       p.x = clamp(p.x + p.vx * dt, -60, W + 60);   // jogador pode sair na grama
       p.y = clamp(p.y + p.vy * dt, -60, H + 60);
       p.kickCd = Math.max(0, p.kickCd - dt);
-      // contato com a bola
+      // v1.65: latch de chute/passe na borda de subida (300ms):
+      // toque rapido entre ticks nao se perde; segurar nao repete
+      const nowMs = Date.now();
+      if (inp.kick && !p.prevKick) p.kickLatch = nowMs + KICK_LATCH_MS;
+      if (inp.pass && !p.prevPass) p.passLatch = nowMs + KICK_LATCH_MS;
+      p.prevKick = !!inp.kick; p.prevPass = !!inp.pass;
+      const wantKick = nowMs < p.kickLatch, wantPass = nowMs < p.passLatch;
       const b = this.ball;
       const dx = b.x - p.x, dy = b.y - p.y;
       const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
-      if (d > 0 && d < min) {
+      // v1.65: chute/passe no alcance do offline (71), nao so encostado
+      if ((wantKick || wantPass) && p.kickCd <= 0 && d <= KICK_REACH) {
+        const ux = d > 0.001 ? dx / d : (i === 0 ? 1 : -1);
+        const uy = d > 0.001 ? dy / d : 0;
+        const power = wantKick ? 640 : 350; // CHUTE/PASSE do cliente v1.60
+        const im = Math.hypot(inp.x, inp.y);
+        const ax = im > 0.1 ? ux * 0.65 + (inp.x / im) * 0.35 : ux;
+        const ay = im > 0.1 ? uy * 0.65 + (inp.y / im) * 0.35 : uy;
+        const am = Math.hypot(ax, ay) || 1;
+        b.vx = (ax / am) * power + p.vx * 0.35;
+        b.vy = (ay / am) * power + p.vy * 0.35;
+        p.kickCd = 0.35; p.kickLatch = 0; p.passLatch = 0;
+      } else if (d > 0 && d < min) {
         const ux = dx / d, uy = dy / d;
         b.x = p.x + ux * min; b.y = p.y + uy * min;
-        if ((inp.kick || inp.pass) && p.kickCd <= 0) {
-          const power = inp.kick ? 640 : 350; // CHUTE/PASSE do cliente v1.60
-          // direcao hibrida do cliente: 65% contato + 35% analogico
-          const im = Math.hypot(inp.x, inp.y);
-          const ax = im > 0.1 ? ux * 0.65 + (inp.x / im) * 0.35 : ux;
-          const ay = im > 0.1 ? uy * 0.65 + (inp.y / im) * 0.35 : uy;
-          const am = Math.hypot(ax, ay) || 1;
-          b.vx = (ax / am) * power + p.vx * 0.35;
-          b.vy = (ay / am) * power + p.vy * 0.35;
-          p.kickCd = 0.35;
-        } else { // conducao curta: bola acompanha o toque
+        const vn = (b.vx - p.vx) * ux + (b.vy - p.vy) * uy;
+        if (vn < -420) { // bloqueio de chute forte: rebate no corpo
+          b.vx -= 1.35 * vn * ux; b.vy -= 1.35 * vn * uy;
+        } else if (Math.hypot(b.vx, b.vy) < 420) { // conducao curta
           b.vx = p.vx * 1.15 + ux * 60;
           b.vy = p.vy * 1.15 + uy * 60;
         }
