@@ -4,10 +4,12 @@
 // e responde GET /health (health check do render.yaml).
 // Protocolo (JSON por WebSocket):
 //   cliente -> {t:"queue", name:"Lucas"}        entra na fila
-//   cliente -> {t:"input", x:-1..1, y:-1..1, kick:bool, pass:bool}
+//   cliente -> {t:"input", seq, x:-1..1, y:-1..1, kick:bool, pass:bool}
 //   cliente -> {t:"ping", ts}  servidor -> {t:"pong", ts}
 //   servidor -> {t:"waiting"} | {t:"matched", side:0|1, opponent:"nome"}
-//   servidor -> {t:"state", tick, ball:{x,y,vx,vy}, players:[{x,y,vx,vy},...], score:[a,b]}
+//   servidor -> {t:"state", tick, ball:{x,y,vx,vy}, players:[{x,y,vx,vy,ack},...], score:[a,b]}
+//     ack = seq do ultimo input recebido daquele jogador (v1.63:
+//     o cliente reaplica os inputs > ack sobre a posicao oficial)
 //   servidor -> {t:"goal", scorer:0|1, score:[a,b]} | {t:"opponent_left"}
 'use strict';
 const http = require('http');
@@ -88,7 +90,7 @@ function wsAttach(socket, onMessage, onClose) {
 // ---------- Partida ----------
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
-           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0 };
+           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0 };
 }
 class Match {
   constructor(a, b) { // b pode ser null = bot
@@ -101,7 +103,9 @@ class Match {
     this.timer = setInterval(() => this.step(1 / TICK_HZ), 1000 / TICK_HZ);
   }
   resetPositions() {
+    const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
     this.players = [newPlayer(0), newPlayer(1)];
+    this.players.forEach((p, i) => { p.ack = acks[i]; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
   }
   botInput() { // bot simples: persegue a bola, chuta perto dela
@@ -200,7 +204,8 @@ class Match {
       this.broadcast({ t: 'state', tick: this.tick,
         ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
         players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
-                                           vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1) })),
+                                           vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
+                                           ack: p.ack || 0 })),
         score: this.score });
     }
   }
@@ -267,6 +272,7 @@ server.on('upgrade', (req, socket) => {
       const p = client.match.players[client.side];
       p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
                   kick: !!msg.kick, pass: !!msg.pass };
+      if (Number.isFinite(msg.seq)) p.ack = Math.max(p.ack || 0, msg.seq | 0);
     }
   }, () => leave(client));
 });
