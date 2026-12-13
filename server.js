@@ -8,6 +8,14 @@
 // e separacao final dos corpos apos a bola.
 // v1.70: separacao dos corpos iterativa e a prova de centros
 // coincidentes (estado enviado nunca penetra, nem no canto).
+// v1.73 VARREDURA chute/gol/divergencia: gol no MESMO limiar do
+// offline (bola 100% alem da linha; antes era 24px mais fundo e
+// a rede matava a bola antes — gol lento NUNCA era marcado e a
+// bola ficava presa na rede), reset com estado imediato, evento
+// kick imediato, chute por contador de apertos (soltar desarma
+// igual offline; buffer antigo segurava o botao 500ms e o 2o
+// chute era ignorado), claim do chute previsto com compensacao
+// de lag, cooldown por botao (45ms, igual offline).
 // Protocolo (JSON por WebSocket):
 //   cliente -> {t:"hello", name}            identifica + recebe a lista
 //   cliente -> {t:"create_room", visibility:"public"|"private", name}
@@ -43,8 +51,9 @@ const PLAYER_MAX = 278, BALL_MAX = 830;
 // v1.65: mesmo modelo de velocidade do cliente offline
 const PLAYER_ACCEL = 11.0, PLAYER_BRAKE = 11.5, PLAYER_GRIP = 10.0,
       PLAYER_REVERSE = 14.0, AIM_SLOW = 0.85, INPUT_DEADZONE = 0.1;
-const KICK_REACH = PLAYER_R + BALL_R + 35; // 88: 71 do offline + tolerancia da posicao atrasada no servidor (chute nao espera o jogador 'chegar' nele)
-const KICK_LATCH_MS = 500; // toque rapido nao se perde entre ticks
+const KICK_REACH = PLAYER_R + BALL_R + 25; // 78: 71 do offline + tolerancia curta da posicao atrasada (claim cobre o chute previsto exato)
+const KICK_LATCH_MS = 500; // armado enquanto segura (offline); soltar desarma
+const BTN_COOLDOWN = 0.045; // mesmo cooldown por botao do offline
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
 const WALL_REST = 0.68, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
 const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
@@ -134,10 +143,13 @@ function wsAttach(socket, onMessage, onClose) {
 // ---------- Partida ----------
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
-           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0, pendingAck: 0,
+           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, passCd: 0, ack: 0, pendingAck: 0,
            kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false,
            kickAim: null, passAim: null,
-           kickFired: false, passFired: false };
+           kickFired: false, passFired: false,
+           // v1.73: contador de apertos do cliente + claim aplicado
+           kickPresses: 0, passPresses: 0, kickClaimId: -1, passClaimId: -1,
+           kickPressAt: 0, passPressAt: 0, kickCancelAt: 0, passCancelAt: 0 };
 }
 // v1.65: velocidade igual ao offline (accel/freio/grip/reversao/mira)
 function stepPlayerVelocity(p, inp, dt) {
@@ -191,15 +203,20 @@ class Match {
       // rajada p/ o celular parsear/corrigir de uma vez —
       // rajada vira tremor/lag percebido. Estado pulado nao
       // faz falta: cliente preve local e reconcilia no ultimo.
-      if (stepped && !this.dead && now - this._lastSnap >= 15) {
+      if (stepped && !this.dead && now - this._lastSnap >= 11) { // v1.73: 15 pulava tick (gap 22ms)
         this._lastSnap = now; this.broadcastState();
       }
     }, 8);
   }
   resetPositions() {
     const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
+    const keep = this.players.map(p => ({ kp: p.kickPresses, pp: p.passPresses,
+      kc: p.kickClaimId, pc: p.passClaimId, input: p.input }));
     this.players = [newPlayer(0), newPlayer(1)];
-    this.players.forEach((p, i) => { p.ack = acks[i]; });
+    this.players.forEach((p, i) => { p.ack = acks[i];
+      p.kickPresses = keep[i].kp; p.passPresses = keep[i].pp;
+      p.kickClaimId = keep[i].kc; p.passClaimId = keep[i].pc;
+      p.input = keep[i].input; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
   }
   step(dt) {
@@ -216,34 +233,46 @@ class Match {
       p.x += p.vx * dt; p.y += p.vy * dt;
       clampPlayer(p); // mureta/postes iguais ao cliente
       p.kickCd = Math.max(0, p.kickCd - dt);
-      // v1.66: chute/passe armado — toque rapido (latch 300ms)
-      // ou segurar ate a bola entrar no alcance (igual offline);
-      // dispara 1x por aperto (fired reseta ao soltar)
+      p.passCd = Math.max(0, p.passCd - dt);
+      // v1.73: disparo 1x por APERTO (contador kp/pp do cliente,
+      // registrado na recepcao do input). Segurar = armado ate a
+      // bola entrar no alcance; soltar desarma (offline igual).
+      // Antes o cliente segurava kick=true por 500ms apos soltar
+      // e o fired nunca resetava: 2o chute rapido era ignorado
+      // aqui mas previsto no cliente (bola fantasma/divergencia),
+      // e toque fora do alcance chutava sozinho 400ms depois.
       const nowMs = Date.now();
-      // v1.66: mira capturada no APERTO (cliente preve com a mira
-      // do toque; usar o input do disparo divergia a direcao)
-      if (inp.kick && !p.prevKick) { p.kickLatch = nowMs + KICK_LATCH_MS;
+      const heldKick = inp.kh !== undefined ? !!inp.kh : !!inp.kick;
+      const heldPass = inp.ph !== undefined ? !!inp.ph : !!inp.pass;
+      // cliente antigo (sem contador): borda de subida do botao
+      if (inp.kp === undefined && inp.kick && !p.prevKick) {
+        p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
+        p.kickPressAt = nowMs; p.kickCancelAt = 0;
         p.kickAim = { x: inp.x, y: inp.y }; }
-      if (inp.pass && !p.prevPass) { p.passLatch = nowMs + KICK_LATCH_MS;
+      if (inp.pp === undefined && inp.pass && !p.prevPass) {
+        p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
+        p.passPressAt = nowMs; p.passCancelAt = 0;
         p.passAim = { x: inp.x, y: inp.y }; }
-      // segurando e mirando: mira acompanha; soltou o analogico
-      // apos toque rapido: mantem a mira do aperto
-      if (inp.kick && Math.hypot(inp.x, inp.y) > 0.1)
+      // segurando e mirando: mira acompanha o analogico
+      if (heldKick && Math.hypot(inp.x, inp.y) > 0.1)
         p.kickAim = { x: inp.x, y: inp.y };
-      if (inp.pass && Math.hypot(inp.x, inp.y) > 0.1)
+      if (heldPass && Math.hypot(inp.x, inp.y) > 0.1)
         p.passAim = { x: inp.x, y: inp.y };
       if (!inp.kick) p.kickFired = false;
       if (!inp.pass) p.passFired = false;
       p.prevKick = !!inp.kick; p.prevPass = !!inp.pass;
-      const wantKick = (nowMs < p.kickLatch || inp.kick) && !p.kickFired;
-      const wantPass = (nowMs < p.passLatch || inp.pass) && !p.passFired;
+      const wantKick = !p.kickFired && (heldKick ||
+        (nowMs < p.kickLatch && !(p.kickCancelAt && nowMs >= p.kickCancelAt)));
+      const wantPass = !p.passFired && (heldPass ||
+        (nowMs < p.passLatch && !(p.passCancelAt && nowMs >= p.passCancelAt)));
       const b = this.ball;
       const dx = b.x - p.x, dy = b.y - p.y;
       const d = Math.hypot(dx, dy);
-      if ((wantKick || wantPass) && p.kickCd <= 0 && d <= KICK_REACH) {
+      if ((wantKick && p.kickCd <= 0 || wantPass && p.passCd <= 0) && d <= KICK_REACH) {
+        // se os dois querem, CHUTE tem prioridade (como antes)
         const ux = d > 0.001 ? dx / d : (i === 0 ? 1 : -1);
         const uy = d > 0.001 ? dy / d : 0;
-        const isPass = !wantKick;
+        const isPass = !(wantKick && p.kickCd <= 0);
         const power = isPass ? 350 : 640; // CHUTE/PASSE v1.60
         const aimInp = (isPass ? p.passAim : p.kickAim) || inp;
         const im = Math.hypot(aimInp.x, aimInp.y);
@@ -256,8 +285,9 @@ class Match {
         b.vy = (ay / am) * power + b.vy * keep + p.vy * mom;
         const bsp = Math.hypot(b.vx, b.vy);
         if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
-        p.kickCd = 0.12; p.kickLatch = 0; p.passLatch = 0;
-        if (isPass) p.passFired = true; else p.kickFired = true;
+        if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; }
+        else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; }
+        this.broadcastKick(i, power); // v1.73: aviso imediato aos dois
       }
     }
     // corpo a corpo: separacao + troca parcial de impulso
@@ -301,12 +331,20 @@ class Match {
         this.clampBallInside(gy0, gy1);
       }
     }
-    // gol: cruzou a linha dentro da boca
-    if (b.x < -GOAL_DEPTH / 2 || b.x > W + GOAL_DEPTH / 2) {
+    // gol: MESMO limiar do offline — 100% da bola alem da linha
+    // entre os postes. Antes era GOAL_DEPTH/2 (24px mais fundo):
+    // a rede amortece a bola (0,90/tick) e chute/gol a menos de
+    // ~300px/s parava dentro da rede SEM marcar, para sempre —
+    // a bola nao voltava pro meio (relato do Lucas). Medido:
+    // v=90/160/260 parava em x=1057/1075/1091, placar 0x0.
+    const inMouth = b.y > gy0 + POST_R && b.y < gy1 - POST_R;
+    if (inMouth && (b.x + BALL_R < 0 || b.x - BALL_R > W)) {
       const scorer = b.x < 0 ? 1 : 0;
       this.score[scorer]++;
       this.broadcast({ t: 'goal', scorer, score: this.score });
       this.resetPositions();
+      this.broadcastState(); // v1.73: meio de campo na hora, sem esperar o snapshot
+      this._lastSnap = Date.now();
     }
     // separacao final: a bola pode empurrar um corpo p/ dentro
     // do outro nos sub-passos; o estado enviado nunca penetra
@@ -341,6 +379,42 @@ class Match {
         c.vx += ux * j; c.vy += uy * j;
       }
     }
+  }
+  broadcastKick(side, power) {
+    const b = this.ball;
+    this.broadcast({ t: 'kick', side, power, tick: this.tick,
+      ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
+              vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
+  }
+  // v1.73 COMPENSACAO DE LAG: o cliente previu o chute na tela
+  // dele (alcance/formula do offline) e manda a foto do momento.
+  // Se plausivel contra o estado oficial (bola/jogador perto do
+  // servidor, distancia do chute <= alcance+folga, velocidade
+  // dentro do teto, cooldown ok, 1x por aperto), a bola oficial
+  // adota a velocidade prevista — a mesma que o chutador ja ve —
+  // e os dois recebem o evento na hora. Sem isso o servidor
+  // recalculava com posicoes atrasadas pelo transito e cada
+  // tela via a bola num lugar (divergencia medida ~28px no voo,
+  // ate 200px+ quando o chute era ignorado aqui).
+  applyKickClaim(side, msg) {
+    const p = this.players[side], b = this.ball;
+    const isPass = msg.power === 350;
+    if (!isPass && msg.power !== 640) return;
+    const id = msg.id | 0;
+    if (isPass ? id === p.passClaimId : id === p.kickClaimId) return;
+    if (isPass ? p.passCd > 0 : p.kickCd > 0) return;
+    const bx = Number(msg.bx), by = Number(msg.by);
+    const bvx = Number(msg.bvx), bvy = Number(msg.bvy);
+    const px = Number(msg.px), py = Number(msg.py);
+    if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return;
+    if (Math.hypot(bvx, bvy) > BALL_MAX + 1) return;
+    if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return; // alcance offline + folga
+    if (Math.hypot(bx - b.x, by - b.y) > 170) return;  // foto perto da bola oficial
+    if (Math.hypot(px - p.x, py - p.y) > 170) return;  // e do jogador oficial
+    b.vx = bvx; b.vy = bvy;
+    if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0; p.passClaimId = id; }
+    else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0; p.kickClaimId = id; }
+    this.broadcastKick(side, msg.power);
   }
   broadcastState() {
     const b = this.ball;
@@ -707,9 +781,39 @@ server.on('upgrade', (req, socket) => {
         if (client.match) {
           const p = client.match.players[client.side];
           p.input = { x: clamp(Number(msg.x) || 0, -1, 1), y: clamp(Number(msg.y) || 0, -1, 1),
-                      kick: !!msg.kick, pass: !!msg.pass };
+                      kick: !!msg.kick, pass: !!msg.pass,
+                      kh: msg.kh === undefined ? undefined : !!msg.kh,
+                      ph: msg.ph === undefined ? undefined : !!msg.ph,
+                      kp: Number.isFinite(msg.kp) ? msg.kp | 0 : undefined,
+                      pp: Number.isFinite(msg.pp) ? msg.pp | 0 : undefined };
           if (Number.isFinite(msg.seq)) p.pendingAck = Math.max(p.pendingAck || 0, msg.seq | 0);
+          // v1.73: aperto novo (contador) arma 1 disparo com a
+          // mira do aperto; soltar desarma apos janela curta de
+          // 100ms do aperto (toque rapido em alcance ainda sai,
+          // toque fora do alcance nao chuta sozinho depois).
+          const nowMs = Date.now();
+          if (p.input.kp !== undefined && p.input.kp !== p.kickPresses) {
+            p.kickPresses = p.input.kp;
+            p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
+            p.kickPressAt = nowMs; p.kickCancelAt = 0;
+            p.kickAim = { x: clamp(Number(msg.kax) || 0, -1, 1),
+                          y: clamp(Number(msg.kay) || 0, -1, 1) };
+          }
+          if (p.input.pp !== undefined && p.input.pp !== p.passPresses) {
+            p.passPresses = p.input.pp;
+            p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
+            p.passPressAt = nowMs; p.passCancelAt = 0;
+            p.passAim = { x: clamp(Number(msg.pax) || 0, -1, 1),
+                          y: clamp(Number(msg.pay) || 0, -1, 1) };
+          }
+          if (p.input.kh === false && p.kickLatch && !p.kickCancelAt)
+            p.kickCancelAt = Math.max(nowMs, p.kickPressAt + 100);
+          if (p.input.ph === false && p.passLatch && !p.passCancelAt)
+            p.passCancelAt = Math.max(nowMs, p.passPressAt + 100);
         }
+        break;
+      case 'kick_fire': // v1.73: claim do chute previsto no cliente
+        if (client.match) client.match.applyKickClaim(client.side, msg);
         break;
       // 'queue' (pareamento antigo) nao existe mais: cliente velho
       // recebe erro claro em vez de ficar esperando para sempre
