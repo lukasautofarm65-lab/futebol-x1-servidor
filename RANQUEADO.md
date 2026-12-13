@@ -108,25 +108,36 @@ Servidor → cliente: `rank_auth_ok`, `rank_error`,
   sessão. SDK nativo de Google Sign-In exigiria casca/APK
   novo e fica como evolução opcional; o backend já aceita
   ID token direto (`rank_google`) para esse futuro.
-- **Credencial não pode ser inventada.** Em 2026-12-13 o
-  Lucas autorizou os Termos do Google Cloud e iniciou a
-  criação do projeto "X1 Arena" + consentimento + credencial
-  Web na conta dele. Redirect autorizado definido:
+- **Credencial criada em 2026-12-13** na conta Achadinhos,
+  projeto "X1 Arena" (`x1-arena-517620`), consentimento
+  externo em modo **Testando**, usuários de teste
+  `achadinhosinteligentes66@gmail.com` e
+  `lukasautofarm65@gmail.com`. Client ID público
+  `545779507886-big1mbu9rgsa5hqdn95uv060cokcir75.apps.googleusercontent.com`
+  já é o padrão no servidor (sobrescrevível por
+  `GOOGLE_CLIENT_ID`). Redirect autorizado:
   `https://futebol-x1-servidor-55cd03-meu-projeto-c060.guaracloud.com/auth/google/callback`
   (o servidor implementa exatamente `/auth/google/callback` e
   monta o `redirect_uri` da origem pública, respeitando
   proxy/`PUBLIC_ORIGIN`).
-- **Como o Lucas ativa (sem expor o secret):** no painel da
-  Guara, abrir o serviço `futebol-x1-servidor` →
+- **Falta só o secret (sem expor):** o Client Secret não foi
+  copiado nem deve ir por chat. O Lucas baixa o JSON/guarda a
+  chave na aba do Google Cloud e cola **só** no painel da
+  Guara: serviço `futebol-x1-servidor` →
   configurações/variáveis de ambiente → adicionar
-  `GOOGLE_CLIENT_ID` (ID público da credencial Web) e
-  `GOOGLE_CLIENT_SECRET` (segredo da credencial, colado só
-  ali, nunca no chat nem no jogo) → salvar e redeployar. Sem
-  as variáveis, o servidor responde `googleEnabled:false` e a
-  UI não finge login. Atenção: o domínio atual da Guara é de
-  teste grátis (temporário) — ao migrar para domínio
-  definitivo, atualizar o redirect autorizado no Google
-  Cloud e a origem pública do servidor.
+  `GOOGLE_CLIENT_SECRET` (e, recomendado,
+  `PUBLIC_ORIGIN=https://futebol-x1-servidor-55cd03-meu-projeto-c060.guaracloud.com`)
+  → salvar e redeployar. `googleEnabled` só vira `true` com
+  ID **e** secret presentes; sem secret, a UI não finge
+  login.
+- **Consentimento em teste:** enquanto estiver em modo
+  Testando, só os 2 usuários de teste conseguem logar.
+  Publicar o consentimento depois para liberar geral (pode
+  exigir verificação do Google conforme escopos/domínio).
+  Atenção: o domínio atual da Guara é de teste grátis
+  (temporário) — ao migrar para domínio definitivo,
+  atualizar o redirect autorizado no Google Cloud e a origem
+  pública do servidor.
 
 ## Limites honestos — dependem de infraestrutura
 

@@ -975,8 +975,14 @@ const path = require('path');
 const https = require('https');
 const RANKED_DATA_FILE = process.env.RANKED_DATA_FILE ||
   path.join(__dirname, 'ranked-data.json');
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+// Client ID publico do projeto X1 Arena (x1-arena-517620),
+// criado pelo Lucas em 2026-12-13; pode ser sobrescrito por
+// ambiente. O SECRET nunca vai no codigo: so GOOGLE_CLIENT_SECRET
+// no ambiente do servidor (painel da Guara).
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID ||
+  '545779507886-big1mbu9rgsa5hqdn95uv060cokcir75.apps.googleusercontent.com';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const GOOGLE_CONFIGURED = !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
 const GOOGLE_JWKS_URL = process.env.GOOGLE_JWKS_URL ||
   'https://www.googleapis.com/oauth2/v3/certs';
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL ||
@@ -1373,7 +1379,7 @@ function recoverPendingRanked() {
   if (!lastIntegrity.ok) saveRankedDb(); // persiste a flag
   console.log('ranqueado: jogadores=' + Object.keys(rankedDb.players).length +
     ' integridade=' + (lastIntegrity.ok ? 'ok' : 'DIVERGENCIA') +
-    ' google=' + (GOOGLE_CLIENT_ID ? 'configurado' : 'desligado'));
+    ' google=' + (GOOGLE_CONFIGURED ? 'configurado' : 'desligado (falta GOOGLE_CLIENT_SECRET no ambiente)'));
 }
 // ---------- Fila / matchmaking ----------
 const rankQueue = new Map(); // accountId -> {accountId, client, joinedAt, lastNotifyAt}
@@ -1504,7 +1510,7 @@ const b64urlJson = s => JSON.parse(Buffer.from(s, 'base64url').toString('utf8'))
 // Assinatura RS256 via JWKS (kid), iss, aud, exp, sub obrigatorio.
 // Identidade e o sub — nunca so o e-mail.
 async function verifyGoogleIdToken(idToken) {
-  if (!GOOGLE_CLIENT_ID) throw new Error('google_not_configured');
+  if (!GOOGLE_CONFIGURED) throw new Error('google_not_configured');
   if (typeof idToken !== 'string' || idToken.length > 8192)
     throw new Error('token invalido');
   const parts = idToken.split('.');
@@ -1618,7 +1624,7 @@ function googlePage(res, status, title, bodyHtml) {
     bodyHtml + '</div></body></html>');
 }
 function handleGoogleStart(req, res, url) {
-  if (!GOOGLE_CLIENT_ID)
+  if (!GOOGLE_CONFIGURED)
     return googlePage(res, 503, 'Login Google',
       '<p>O login com Google ainda não foi configurado neste servidor.</p>' +
       '<p>Volte ao jogo e entre com sua conta normalmente.</p>');
@@ -1648,7 +1654,7 @@ function handleGoogleStart(req, res, url) {
   res.end();
 }
 async function handleGoogleCallback(req, res, url) {
-  if (!GOOGLE_CLIENT_ID)
+  if (!GOOGLE_CONFIGURED)
     return googlePage(res, 503, 'Login Google',
       '<p>O login com Google ainda não foi configurado neste servidor.</p>');
   pruneGoogleMaps();
@@ -1764,7 +1770,7 @@ function attachAccount(client, player) {
 }
 function sendAuthOk(client, player, extra) {
   wsSend(client.socket, Object.assign({ t: 'rank_auth_ok',
-    playerId: player.id, googleEnabled: !!GOOGLE_CLIENT_ID,
+    playerId: player.id, googleEnabled: GOOGLE_CONFIGURED,
     profile: profileOf(player) }, extra || {}));
   // resultados que chegaram com o jogador offline
   const notices = rankedDb.pendingNotices[player.id] || [];
@@ -1824,7 +1830,7 @@ function handleRankAuth(client, msg) {
     { token: created.token, recoveryCode: created.recoveryCode });
 }
 async function handleRankGoogle(client, msg) {
-  if (!GOOGLE_CLIENT_ID)
+  if (!GOOGLE_CONFIGURED)
     return rankError(client, 'google_not_configured',
       'O login com Google ainda não foi configurado neste servidor.');
   if (googleRateLimited(client))
@@ -1854,7 +1860,7 @@ function handleRankMessage(client, msg) {
     case 'rank_auth': return handleRankAuth(client, msg);
     case 'rank_google': return handleRankGoogle(client, msg);
     case 'rank_google_link_start': {
-      if (!GOOGLE_CLIENT_ID)
+      if (!GOOGLE_CONFIGURED)
         return rankError(client, 'google_not_configured',
           'O login com Google ainda não foi configurado neste servidor.');
       if (!client.accountId)
@@ -1870,7 +1876,7 @@ function handleRankMessage(client, msg) {
         url: origin + '/auth/google/start?link=' + encodeURIComponent(linkCode) });
     }
     case 'rank_google_code': {
-      if (!GOOGLE_CLIENT_ID)
+      if (!GOOGLE_CONFIGURED)
         return rankError(client, 'google_not_configured',
           'O login com Google ainda não foi configurado neste servidor.');
       if (googleRateLimited(client))
@@ -2245,7 +2251,7 @@ const server = http.createServer((req, res) => {
       rooms: rooms.size, matches: playing, clients: clients.size,
       ranked: { players: Object.keys(rankedDb.players).length,
                 queue: rankQueue.size, integrityOk: lastIntegrity.ok,
-                googleEnabled: !!GOOGLE_CLIENT_ID } }));
+                googleEnabled: GOOGLE_CONFIGURED } }));
   } else { res.writeHead(404); res.end(); }
 });
 server.on('upgrade', (req, socket) => {
