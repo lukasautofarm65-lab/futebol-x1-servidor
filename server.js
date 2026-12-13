@@ -17,7 +17,7 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 8080);
 const BOT_FILL_MS = Number(process.env.BOT_FILL_MS || 20000); // fila vazia -> bot
-const TICK_HZ = 60, SNAP_HZ = 60; // v1.65: broadcast 30->60Hz (bola/rival sem degrau de 33ms; estado ~150B, CPU medida folgada)
+const TICK_HZ = 60, SNAP_HZ = 60; // v1.65: broadcast 60Hz; v1.66: fisica da bola igual ao cliente/offline
 
 // Mesmas dimensoes/constantes-base do cliente v1.60 (assets/index.html)
 const W = 1060, H = 580, GOAL = 196, GOAL_DEPTH = 82;
@@ -26,10 +26,13 @@ const PLAYER_MAX = 278, BALL_MAX = 830;
 // v1.65: mesmo modelo de velocidade do cliente offline
 const PLAYER_ACCEL = 11.0, PLAYER_BRAKE = 11.5, PLAYER_GRIP = 10.0,
       PLAYER_REVERSE = 14.0, AIM_SLOW = 0.85, INPUT_DEADZONE = 0.1;
-const KICK_REACH = PLAYER_R + BALL_R + 18; // 71, igual ao offline
-const KICK_LATCH_MS = 300; // toque rapido nao se perde entre ticks
+const KICK_REACH = PLAYER_R + BALL_R + 35; // 88: 71 do offline + tolerancia da posicao atrasada no servidor (chute nao espera o jogador 'chegar' nele)
+const KICK_LATCH_MS = 500; // toque rapido nao se perde entre ticks
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
-const WALL_REST = 0.68;
+const WALL_REST = 0.68, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
+const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
+const restByImpact = (imp, soft, hard, full) => {
+  const t = clamp(imp / full, 0, 1); return soft + (hard - soft) * t * t * (3 - 2 * t); };
 
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 
@@ -96,7 +99,9 @@ function wsAttach(socket, onMessage, onClose) {
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
            input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, ack: 0,
-           kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false };
+           kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false,
+           kickAim: null, passAim: null,
+           kickFired: false, passFired: false };
 }
 // v1.65: velocidade igual ao offline (accel/freio/grip/reversao/mira)
 function stepPlayerVelocity(p, inp, dt) {
@@ -131,9 +136,19 @@ class Match {
     this.players = [newPlayer(0), newPlayer(1)];
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
     this.score = [0, 0];
-    this.tick = 0;
+    this.tick = 0; this.squeezeT = 0;
     this.dead = false;
-    this.timer = setInterval(() => this.step(1 / TICK_HZ), 1000 / TICK_HZ);
+    // v1.66: acumulador por tempo real — setInterval atrasado nao
+    // deixa o servidor em camera lenta vs os clientes
+    this._last = Date.now(); this._acc = 0;
+    this.timer = setInterval(() => {
+      const now = Date.now();
+      this._acc += Math.min(now - this._last, 250); this._last = now;
+      while (this._acc >= 1000 / TICK_HZ) {
+        this._acc -= 1000 / TICK_HZ; this.step(1 / TICK_HZ);
+        if (this.dead) break;
+      }
+    }, 8);
   }
   resetPositions() {
     const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
@@ -144,7 +159,8 @@ class Match {
   botInput() { // bot simples: persegue a bola, chuta perto dela
     const p = this.players[1], b = this.ball;
     const dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy) || 1;
-    p.input = { x: dx / d, y: dy / d, kick: d < PLAYER_R + BALL_R + 6, pass: false };
+    p.input = { x: dx / d, y: dy / d,
+      kick: d < PLAYER_R + BALL_R + 6 && p.kickCd <= 0, pass: false };
   }
   step(dt) {
     if (this.dead) return;
@@ -156,38 +172,48 @@ class Match {
       p.x = clamp(p.x + p.vx * dt, -60, W + 60);   // jogador pode sair na grama
       p.y = clamp(p.y + p.vy * dt, -60, H + 60);
       p.kickCd = Math.max(0, p.kickCd - dt);
-      // v1.65: latch de chute/passe na borda de subida (300ms):
-      // toque rapido entre ticks nao se perde; segurar nao repete
+      // v1.66: chute/passe armado — toque rapido (latch 300ms)
+      // ou segurar ate a bola entrar no alcance (igual offline);
+      // dispara 1x por aperto (fired reseta ao soltar)
       const nowMs = Date.now();
-      if (inp.kick && !p.prevKick) p.kickLatch = nowMs + KICK_LATCH_MS;
-      if (inp.pass && !p.prevPass) p.passLatch = nowMs + KICK_LATCH_MS;
+      // v1.66: mira capturada no APERTO (cliente preve com a mira
+      // do toque; usar o input do disparo divergia a direcao)
+      if (inp.kick && !p.prevKick) { p.kickLatch = nowMs + KICK_LATCH_MS;
+        p.kickAim = { x: inp.x, y: inp.y }; }
+      if (inp.pass && !p.prevPass) { p.passLatch = nowMs + KICK_LATCH_MS;
+        p.passAim = { x: inp.x, y: inp.y }; }
+      // segurando e mirando: mira acompanha; soltou o analogico
+      // apos toque rapido: mantem a mira do aperto
+      if (inp.kick && Math.hypot(inp.x, inp.y) > 0.1)
+        p.kickAim = { x: inp.x, y: inp.y };
+      if (inp.pass && Math.hypot(inp.x, inp.y) > 0.1)
+        p.passAim = { x: inp.x, y: inp.y };
+      if (!inp.kick) p.kickFired = false;
+      if (!inp.pass) p.passFired = false;
       p.prevKick = !!inp.kick; p.prevPass = !!inp.pass;
-      const wantKick = nowMs < p.kickLatch, wantPass = nowMs < p.passLatch;
+      const wantKick = (nowMs < p.kickLatch || inp.kick) && !p.kickFired;
+      const wantPass = (nowMs < p.passLatch || inp.pass) && !p.passFired;
       const b = this.ball;
       const dx = b.x - p.x, dy = b.y - p.y;
-      const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
-      // v1.65: chute/passe no alcance do offline (71), nao so encostado
+      const d = Math.hypot(dx, dy);
       if ((wantKick || wantPass) && p.kickCd <= 0 && d <= KICK_REACH) {
         const ux = d > 0.001 ? dx / d : (i === 0 ? 1 : -1);
         const uy = d > 0.001 ? dy / d : 0;
-        const power = wantKick ? 640 : 350; // CHUTE/PASSE do cliente v1.60
-        const im = Math.hypot(inp.x, inp.y);
-        const ax = im > 0.1 ? ux * 0.65 + (inp.x / im) * 0.35 : ux;
-        const ay = im > 0.1 ? uy * 0.65 + (inp.y / im) * 0.35 : uy;
+        const isPass = !wantKick;
+        const power = isPass ? 350 : 640; // CHUTE/PASSE v1.60
+        const aimInp = (isPass ? p.passAim : p.kickAim) || inp;
+        const im = Math.hypot(aimInp.x, aimInp.y);
+        const ax = im > 0.1 ? ux * 0.65 + (aimInp.x / im) * 0.35 : ux;
+        const ay = im > 0.1 ? uy * 0.65 + (aimInp.y / im) * 0.35 : uy;
         const am = Math.hypot(ax, ay) || 1;
-        b.vx = (ax / am) * power + p.vx * 0.35;
-        b.vy = (ay / am) * power + p.vy * 0.35;
-        p.kickCd = 0.35; p.kickLatch = 0; p.passLatch = 0;
-      } else if (d > 0 && d < min) {
-        const ux = dx / d, uy = dy / d;
-        b.x = p.x + ux * min; b.y = p.y + uy * min;
-        const vn = (b.vx - p.vx) * ux + (b.vy - p.vy) * uy;
-        if (vn < -420) { // bloqueio de chute forte: rebate no corpo
-          b.vx -= 1.35 * vn * ux; b.vy -= 1.35 * vn * uy;
-        } else if (Math.hypot(b.vx, b.vy) < 420) { // conducao curta
-          b.vx = p.vx * 1.15 + ux * 60;
-          b.vy = p.vy * 1.15 + uy * 60;
-        }
+        // mesma formula do cliente/offline (keep + momentum)
+        const keep = isPass ? 0.04 : 0.22, mom = isPass ? 0.13 : 0.17;
+        b.vx = (ax / am) * power + b.vx * keep + p.vx * mom;
+        b.vy = (ay / am) * power + b.vy * keep + p.vy * mom;
+        const bsp = Math.hypot(b.vx, b.vy);
+        if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
+        p.kickCd = 0.12; p.kickLatch = 0; p.passLatch = 0;
+        if (isPass) p.passFired = true; else p.kickFired = true;
       }
     }
     // corpo a corpo: separacao + troca parcial de impulso
@@ -207,29 +233,43 @@ class Match {
         }
       }
     }
-    // bola
+    // bola v1.66: mesma fisica do cliente/offline (atrito,
+    // parede/poste/rede, contato com momentum, 4 sub-passos) —
+    // a simulacao local do cliente nao diverge do servidor
     const b = this.ball;
-    const sp = Math.hypot(b.vx, b.vy);
-    if (sp > 0) {
-      const drag = BALL_ROLL + BALL_DRAG_LIN * sp + BALL_DRAG_QUAD * sp * sp;
-      const ns = Math.max(0, Math.min(BALL_MAX, sp - drag * dt));
-      b.vx *= ns / sp; b.vy *= ns / sp;
-    }
-    b.x += b.vx * dt; b.y += b.vy * dt;
     const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
-    if (b.y < BALL_R) { b.y = BALL_R; b.vy = Math.abs(b.vy) * WALL_REST; }
-    if (b.y > H - BALL_R) { b.y = H - BALL_R; b.vy = -Math.abs(b.vy) * WALL_REST; }
-    if (b.x < BALL_R && !(b.y > gy0 && b.y < gy1)) { b.x = BALL_R; b.vx = Math.abs(b.vx) * WALL_REST; }
-    if (b.x > W - BALL_R && !(b.y > gy0 && b.y < gy1)) { b.x = W - BALL_R; b.vx = -Math.abs(b.vx) * WALL_REST; }
-    // postes (R=8 no cliente): rebote circular
-    for (const [px, py] of [[0, gy0], [0, gy1], [W, gy0], [W, gy1]]) {
-      const dx = b.x - px, dy = b.y - py;
-      const d = Math.hypot(dx, dy), min = BALL_R + 8;
-      if (d > 0 && d < min) {
-        const ux = dx / d, uy = dy / d;
-        b.x = px + ux * min; b.y = py + uy * min;
-        const vn = b.vx * ux + b.vy * uy;
-        if (vn < 0) { b.vx -= (1 + 0.72) * vn * ux; b.vy -= (1 + 0.72) * vn * uy; }
+    const inBox = (b.x < 0 || b.x > W) && b.y > gy0 && b.y < gy1 &&
+      b.x > -GOAL_DEPTH && b.x < W + GOAL_DEPTH;
+    if (inBox) { b.vx *= 0.90; b.vy *= 0.90; }
+    else {
+      const sp = Math.hypot(b.vx, b.vy);
+      if (sp > 0) {
+        const dec = (BALL_ROLL + BALL_DRAG_LIN * sp + BALL_DRAG_QUAD * sp * sp) * dt;
+        const ns = Math.max(0, sp - dec);
+        b.vx *= ns / sp; b.vy *= ns / sp;
+      }
+    }
+    if (Math.hypot(b.vx, b.vy) < 7) { b.vx = 0; b.vy = 0; }
+    // anti-prensa (igual cliente): bola prensada entre os dois
+    // corpos escapa p/ o lado em vez de travar a disputa
+    const minD = PLAYER_R + BALL_R + 3;
+    if (Math.hypot(b.x - this.players[0].x, b.y - this.players[0].y) < minD &&
+        Math.hypot(b.x - this.players[1].x, b.y - this.players[1].y) < minD &&
+        Math.hypot(b.vx, b.vy) < 140) {
+      this.squeezeT += dt;
+      if (this.squeezeT > 0.3) { this.squeezeT = 0;
+        b.vy = (b.y < H / 2 ? -1 : 1) * 280; b.vx *= 0.3; }
+    } else this.squeezeT = 0;
+    const h = dt / 4;
+    for (let sub = 0; sub < 4; sub++) {
+      const prevX = b.x;
+      b.x += b.vx * h; b.y += b.vy * h;
+      this.ballWalls(prevX, gy0, gy1);
+      for (const p of this.players) this.collideBall(p);
+      this.clampBallInside(gy0, gy1);
+      for (let k = 0; k < 4; k++) {
+        for (const p of this.players) this.separateBallShared(p);
+        this.clampBallInside(gy0, gy1);
       }
     }
     // gol: cruzou a linha dentro da boca
@@ -247,6 +287,118 @@ class Match {
                                            ack: p.ack || 0 })),
         score: this.score });
     }
+  }
+  clampBallInside(gy0, gy1) {
+    const b = this.ball;
+    for (const side of [0, 1]) {
+      if (side ? b.x <= W : b.x >= 0) continue;
+      const dir = side ? 1 : -1, mx = side ? W : 0, bx = mx + dir * GOAL_DEPTH;
+      const segs = [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
+                    [mx, gy1, bx, gy1 - GOAL_BACK_INSET],
+                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]];
+      for (const sg of segs) this.resolveNetSegment(sg, false);
+    }
+    b.y = clamp(b.y, BALL_R, H - BALL_R);
+    const inMouth = b.y > gy0 + POST_R && b.y < gy1 - POST_R;
+    if (inMouth) b.x = clamp(b.x, -GOAL_DEPTH + BALL_R, W + GOAL_DEPTH - BALL_R);
+    else b.x = clamp(b.x, BALL_R, W - BALL_R);
+  }
+  resolveNetSegment(sg, impact) {
+    const b = this.ball;
+    const dx = sg[2] - sg[0], dy = sg[3] - sg[1], L2 = dx * dx + dy * dy || 1;
+    let t = ((b.x - sg[0]) * dx + (b.y - sg[1]) * dy) / L2; t = clamp(t, 0, 1);
+    const cx = sg[0] + dx * t, cy = sg[1] + dy * t;
+    let nx = b.x - cx, ny = b.y - cy; const d = Math.hypot(nx, ny);
+    if (d >= BALL_R) return;
+    if (d < 0.001) { const L = Math.sqrt(L2); nx = -dy / L; ny = dx / L;
+      if ((b.x - W / 2) * nx < 0) { nx = -nx; ny = -ny; } }
+    else { nx /= d; ny /= d; }
+    b.x = cx + nx * BALL_R; b.y = cy + ny * BALL_R;
+    if (!impact) return;
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) {
+      b.vx -= (1 + NET_REST) * vn * nx; b.vy -= (1 + NET_REST) * vn * ny;
+      if (-vn > 30) { const tx = -ny, ty = nx, vt = b.vx * tx + b.vy * ty;
+        b.vx -= tx * vt * 0.65; b.vy -= ty * vt * 0.65; }
+    }
+  }
+  ballWalls(prevX, gy0, gy1) {
+    const b = this.ball;
+    const inOpening = b.y > gy0 + POST_R && b.y < gy1 - POST_R;
+    if (b.y < BALL_R) { b.y = BALL_R;
+      if (b.vy < 0) { const imp = -b.vy;
+        b.vy = imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vx *= 0.965; } }
+    else if (b.y > H - BALL_R) { b.y = H - BALL_R;
+      if (b.vy > 0) { const imp = b.vy;
+        b.vy = -imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vx *= 0.965; } }
+    if (!inOpening) {
+      if (b.x < BALL_R && prevX >= 0) { b.x = BALL_R;
+        if (b.vx < 0) { const imp = -b.vx;
+          b.vx = imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vy *= 0.965; } }
+      else if (b.x > W - BALL_R && prevX <= W) { b.x = W - BALL_R;
+        if (b.vx > 0) { const imp = b.vx;
+          b.vx = -imp * restByImpact(imp, 0.42, WALL_REST, 600); b.vy *= 0.965; } }
+    }
+    for (const side of [0, 1]) {
+      if (side ? b.x <= W : b.x >= 0) continue;
+      const dir = side ? 1 : -1, mx = side ? W : 0, bx = mx + dir * GOAL_DEPTH;
+      const segs = [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
+                    [mx, gy1, bx, gy1 - GOAL_BACK_INSET],
+                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]];
+      for (const sg of segs) this.resolveNetSegment(sg, true);
+    }
+    for (const [px, py] of [[0, gy0], [0, gy1], [W, gy0], [W, gy1]]) {
+      let dx = b.x - px, dy = b.y - py;
+      const d = Math.hypot(dx, dy), min = BALL_R + POST_R;
+      if (d < min) {
+        if (d < 0.001) { dx = px === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
+        b.x = px + dx * min; b.y = py + dy * min;
+        const vn = b.vx * dx + b.vy * dy;
+        if (vn < 0) { const imp = -vn;
+          const e = restByImpact(imp, 0.58, POST_REST, 560);
+          b.vx -= (1 + e) * vn * dx; b.vy -= (1 + e) * vn * dy;
+          const tx = -dy, ty = dx, vt = b.vx * tx + b.vy * ty;
+          b.vx -= tx * vt * 0.06; b.vy -= ty * vt * 0.06; }
+      }
+    }
+  }
+  separateBallShared(p) {
+    const b = this.ball;
+    let dx = b.x - p.x, dy = b.y - p.y;
+    const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
+    if (d >= min) return;
+    if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
+    else { dx /= d; dy /= d; }
+    const overlap = min - Math.max(d, 0.001);
+    const invB = 1 / BALL_MASS, invP = 1 / PLAYER_MASS, tot = invB + invP;
+    b.x += dx * overlap * (invB / tot); b.y += dy * overlap * (invB / tot);
+    p.x -= dx * overlap * (invP / tot); p.y -= dy * overlap * (invP / tot);
+    p.x = clamp(p.x, -60, W + 60); p.y = clamp(p.y, -60, H + 60);
+  }
+  collideBall(p) { // contato classico com massa/momentum (offline)
+    const b = this.ball;
+    let dx = b.x - p.x, dy = b.y - p.y;
+    const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
+    if (d >= min) return;
+    if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
+    else { dx /= d; dy /= d; }
+    this.separateBallShared(p);
+    const rvx = b.vx - p.vx, rvy = b.vy - p.vy;
+    const velRel = rvx * dx + rvy * dy;
+    if (velRel < 0) {
+      const imp = -velRel;
+      const e = restByImpact(imp, 0.09, 0.38, 560);
+      const inv = 1 / BALL_MASS + 1 / PLAYER_MASS;
+      const j = -(1 + e) * velRel / inv;
+      b.vx += j / BALL_MASS * dx; b.vy += j / BALL_MASS * dy;
+      p.vx -= j / PLAYER_MASS * dx; p.vy -= j / PLAYER_MASS * dy;
+      const tx = -dy, ty = dx, rvt = rvx * tx + rvy * ty;
+      let jt = clamp(-rvt * (0.20 / inv), -Math.abs(j) * 0.42, Math.abs(j) * 0.42);
+      b.vx += jt / BALL_MASS * tx; b.vy += jt / BALL_MASS * ty;
+      p.vx -= jt / PLAYER_MASS * tx; p.vy -= jt / PLAYER_MASS * ty;
+    }
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp > BALL_MAX) { b.vx *= BALL_MAX / sp; b.vy *= BALL_MAX / sp; }
   }
   broadcast(obj) { for (const c of this.clients) if (c) wsSend(c.socket, obj); }
   destroy() { this.dead = true; clearInterval(this.timer); }
