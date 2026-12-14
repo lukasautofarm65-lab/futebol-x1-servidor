@@ -1,55 +1,193 @@
-# Futebol X1 — servidor online (Fase 1) pronto para o Render
+# X1 ARENA — servidor separado de recarga TESTE
 
-Atualizado em 13/12/2026: Lucas escolheu o **Render grátis** para
-testar o online (Oracle descartada — cadastro no Brasil só
-Corporate/CNPJ). Passo a passo do Lucas em
-[`PASSO-A-PASSO-LUCAS.md`](PASSO-A-PASSO-LUCAS.md). Zero dependências
-(só Node >= 18), então o deploy é só `node server.js`.
+Servidor Node sem dependências para o Pix dentro do jogo do
+**X1 ARENA TESTE** (300 diamantes / R$ 10,00) via API Cakto.
 
-## O que já faz
-- Fila de partida: primeiro jogador espera, segundo entra e a partida começa.
-- Bot preenche a fila após 20s sem adversário (nunca tela vazia).
-- Física autoritativa no servidor a 60Hz, estado enviado 20x/s.
-- Mesmas medidas do cliente v1.60: campo 1060x580, gol 196,
-  jogador r36, bola r17, velocidade máxima do jogador 278, da bola
-  830, CHUTE 640, PASSE 350, direção híbrida 65% contato + 35%
-  analógico, corpo a corpo e rebote nos postes.
-- Gol, placar, reset de posições, aviso quando o adversário sai.
-- `GET /health` (e `/`) para o health check do Render e para conferir
-  se está no ar e quantas partidas rodam.
-- Escuta em `0.0.0.0:$PORT` (o Render injeta `PORT`) e encerra limpo
-  no SIGTERM (deploy/sono do plano grátis).
+Este pacote é separado do jogo e do servidor principal. Não contém APK,
+dados de jogadores, `ranked-data`, secrets nem código do principal.
 
-## Arquivos do deploy
-- `render.yaml` — blueprint: web service Node, plano **free**, região
-  **virginia** (mais perto do Brasil), health check `/health`,
-  `BOT_FILL_MS=20000`. Precisa ficar na raiz do repositório.
-- `package.json` — `npm start` = `node server.js`, Node >= 18.
-- `server.js` — o servidor (HTTP + WebSocket mínimo, sem pacotes).
-- `test.js` — teste local com 2 jogadores simulados.
+Estado preparado: **pronto para deploy, ainda não deployado**.
+Produto Cakto ativo: `11429553-f7b0-4122-a970-1c1e71374deb`.
+Checkout de fallback: `https://pay.cakto.com.br/iax7o8t_1467932`.
+Offer ID, webhook e Cakto Banking ainda precisam ser confirmados na
+ativação. Nenhuma cobrança real foi gerada por este pacote.
 
-## Cliente do jogo
-O cliente (`futebol-x1-apk/assets/index.html`) já tem o botão
-**JOGAR ONLINE**, a tela de fila com "acordando servidor" (espera de
-~1 min quando o Render dorme) e o endereço configurável na constante
-`ONLINE_SERVER_URL` (vazia até o deploy existir; aceita override por
-`?server=` ou `localStorage fx1server` para teste local). **Não
-publicar atualização do jogo apontando para servidor inexistente**:
-só preencher a constante com o `wss://...onrender.com` depois do
-deploy confirmado e testar antes de publicar pelo Drive.
+## Rodar local
 
-## Limites do plano grátis (teste)
-- Dorme após ~15 min sem tráfego; primeira conexão espera ~1 min.
-- 512 MB / CPU compartilhada: sobra para dezenas de partidas X1
-  (o jogo é leve), mas é ambiente de teste, não produção.
-- Sem disco persistente: rank/conta/chat (fases seguintes) vão
-  precisar de banco ou do servidor pago sempre acordado.
+Requer Node 18+ (usa `fetch` global).
 
-## O que ainda NÃO faz (próximas fases, como no plano)
-- Conta/login, elo/ranqueada, classificação global, chat e amigos.
-- Reconexão no meio da partida; fim de partida por tempo é contado
-  no cliente nesta fase.
+```bash
+npm test
+npm start
+curl http://127.0.0.1:8787/health
+```
 
-## Teste local
-`node test.js` sobe o servidor numa porta de teste, conecta 2
-jogadores simulados, confere pareamento, estados e movimento.
+Sem credenciais, o health esperado é:
+
+```json
+{
+  "ok": true,
+  "paymentActivated": false,
+  "missing": [
+    "CAKTO_CLIENT_ID",
+    "CAKTO_CLIENT_SECRET",
+    "CAKTO_OFFER_ID_DIA300",
+    "CAKTO_WEBHOOK_SECRET"
+  ],
+  "mode": "payment_not_activated"
+}
+```
+
+O health nunca mostra valores de secret, só nomes de variáveis faltantes.
+
+## Endpoints
+
+- `GET /health` — estado de ativação, admin configurado e store.
+- `POST /recarga/charges` — cria/reutiliza cobrança Pix da intenção.
+- `GET /recarga/status/:callback` — polling do APK TESTE.
+- `POST /recarga/intents` — registro/reconciliação de intenção; exige
+  `x-recarga-key` se `RECARGA_INTENT_CREATE_KEY` estiver configurada.
+- `GET /admin/cakto/offers` — diagnóstico protegido para descobrir o
+  offer ID; exige `x-recarga-key` igual a `RECARGA_INTENT_CREATE_KEY`.
+  Não gera cobrança e não expõe secret/token.
+- `POST /webhooks/cakto` — webhook assinado da Cakto.
+
+## Variáveis na Guara
+
+Crie um serviço **separado** do servidor principal, a partir do repositório
+deste pacote. Comando de start: `npm start`. Health check: `/health`.
+Monte volume persistente em `/data` antes de qualquer pagamento real.
+
+### Lucas cola manualmente no painel da Guara
+
+Estes valores nunca vão para chat, GitHub, APK ou arquivo do repositório:
+
+| Variável | Valor |
+|---|---|
+| `CAKTO_CLIENT_ID` | client ID salvo da chave `X1 ARENA TESTE` |
+| `CAKTO_CLIENT_SECRET` | client secret salvo da chave `X1 ARENA TESTE` |
+| `CAKTO_WEBHOOK_SECRET` | secret gerado ao criar o webhook na Cakto |
+| `RECARGA_INTENT_CREATE_KEY` | chave admin forte criada por Lucas só para este servidor de teste |
+
+Gere `RECARGA_INTENT_CREATE_KEY` como uma senha longa aleatória e guarde
+no mesmo lugar seguro das chaves da Cakto. Ela protege o diagnóstico de
+ofertas e o registro de intenções. Não reutilize senha pessoal.
+
+### A gente preenche com valores públicos/conhecidos
+
+| Variável | Valor |
+|---|---|
+| `HOST` | `0.0.0.0` |
+| `CAKTO_API_BASE_URL` | `https://api.cakto.com.br` |
+| `CAKTO_PRODUCT_ID` | `11429553-f7b0-4122-a970-1c1e71374deb` |
+| `CAKTO_OFFER_ID_DIA300` | preencher depois do diagnóstico de ofertas |
+| `CAKTO_CHECKOUT_URL_DIA300` | `https://pay.cakto.com.br/iax7o8t_1467932` |
+| `CAKTO_PIX_EXPIRES_IN` | `900` |
+| `CAKTO_QUERY_ORDER_ON_STATUS` | `false` no começo |
+| `CAKTO_OAUTH_SCOPES` | `payments write read products offers orders` |
+| `RECARGA_STORE_FILE` | `/data/recarga-store.json` |
+| `RECARGA_REQUIRE_CREATE_KEY` | `false` no teste controlado atual |
+| `RECARGA_TRUST_PROXY` | `true` atrás do proxy HTTPS da Guara |
+| `RECARGA_CORS_ORIGIN` | `*` para o WebView do APK teste |
+
+`PORT`: não cadastre manualmente se a Guara injetar a porta
+automaticamente. O servidor lê `PORT` do ambiente e só usa `8787` como
+padrão local. Se a Guara pedir porta fixa no formulário, use a porta que
+ela indicar e confirme pelo log/health.
+
+Sobre `RECARGA_REQUIRE_CREATE_KEY`: com `true`, `POST /recarga/charges`
+também exige header `x-recarga-key`. O APK TESTE atual ainda não envia
+esse header, então mantenha `false` neste primeiro teste controlado ou
+rebuild o cliente para enviar uma chave de portão não secreta. Isso não é
+autenticação definitiva do jogador; antes de abrir para público, ligar a
+cobrança à conta autenticada do jogo.
+
+`CAKTO_QUERY_ORDER_ON_STATUS`: comece `false`, com webhook como fonte de
+confirmação. Só mude para `true` se quiser polling consultando o pedido na
+Cakto e a chave tiver escopo de pedidos funcionando.
+
+## Sequência de ativação
+
+1. **Subir serviço separado na Guara**
+   - Repositório só com este pacote.
+   - Start `npm start`, health `/health`, volume persistente em `/data`.
+   - Cadastrar variáveis acima, inicialmente sem
+     `CAKTO_OFFER_ID_DIA300` e sem `CAKTO_WEBHOOK_SECRET` se o webhook
+     ainda não existir.
+   - Health esperado nessa fase: `paymentActivated:false`, faltando pelo
+     menos offer ID e webhook secret; `adminDiagnosticConfigured:true`;
+     `storePersistentPath:true`; `storeWritable:true`.
+
+2. **Descobrir o offer ID sem gerar cobrança**
+   - Com `CAKTO_CLIENT_ID`, `CAKTO_CLIENT_SECRET` e
+     `RECARGA_INTENT_CREATE_KEY` já no servidor, chamar do PC/terminal:
+
+   ```bash
+   curl -H "x-recarga-key: COLE_A_CHAVE_ADMIN_AQUI" \
+     https://SEU-SERVICO-TESTE/admin/cakto/offers
+   ```
+
+   - A resposta lista ofertas ativas do produto já sanitizadas e traz
+     `recommendedOfferId` quando houver uma oferta ativa de R$ 10,00
+     padrão/única.
+   - Conferir nome/preço/status. Copiar `recommendedOfferId` para
+     `CAKTO_OFFER_ID_DIA300` na Guara e redeployar/reiniciar.
+   - Não usar o slug do checkout como offer ID sem essa confirmação.
+
+3. **Criar webhook na Cakto**
+   - Integrações → Webhooks → criar webhook para o produto
+     **X1 ARENA — 300 Diamantes**.
+   - URL: `https://SEU-SERVICO-TESTE/webhooks/cakto`.
+   - Eventos: compra aprovada, reembolso e chargeback.
+   - Lucas cola o secret do webhook somente em
+     `CAKTO_WEBHOOK_SECRET` na Guara.
+   - Enviar evento de teste da Cakto e conferir resposta do servidor.
+
+4. **Confirmar health final**
+   - `GET https://SEU-SERVICO-TESTE/health` deve retornar
+     `paymentActivated:true`, `missing:[]`,
+     `adminDiagnosticConfigured:true`, `storePersistentPath:true` e
+     `storeWritable:true`.
+   - Isso prova configuração presente, não prova Cakto Banking nem
+     cobrança aprovada.
+
+5. **Ligar o APK TESTE**
+   - Configurar `apiBaseUrl` do cliente TESTE para
+     `https://SEU-SERVICO-TESTE`, rebuildar a cópia teste e instalar por
+     cima. Nenhum secret entra no APK.
+
+6. **Teste controlado**
+   - Primeiro gerar uma cobrança e conferir QR/copia-e-cola/expiração sem
+     pagar.
+   - Se a Cakto recusar por Cakto Banking/conta, parar e resolver no
+     painel/suporte; não tentar contornar.
+   - Pagamento real somente por outra pessoa/conta legítima, nunca
+     autocompra.
+   - Conferir webhook, polling aprovado, crédito de exatamente 300 uma
+     vez, histórico e persistência ao reabrir.
+
+## Segurança e limites
+
+- Secrets só em variáveis do servidor. Nunca no chat, Git, APK ou log.
+- Logs têm só rota sanitizada, status e duração: sem CPF, secret,
+  callback, chave admin ou corpo da requisição.
+- Servidor não guarda CPF bruto; guarda hash do pagador/fingerprint.
+- Store JSON salva de forma atômica com `fsync`. Store corrompido faz o
+  servidor falhar fechado em vez de zerar o ledger.
+- `/data` precisa ser volume persistente com backup. Sem isso, redeploy
+  pode apagar intenções/ledger e o teste não é confiável para dinheiro.
+- Rate limit por IP usa `X-Forwarded-For` somente com
+  `RECARGA_TRUST_PROXY=true`, para uso atrás do proxy da Guara.
+- Diamantes são cosméticos: sem aposta, saque, transferência ou
+  conversão em dinheiro.
+
+## Testes deste pacote
+
+```bash
+npm test
+```
+
+Cobrem health incompleto/completo fictício, diagnóstico de ofertas com
+mock, autenticação admin, trava opcional de criação, cobrança Pix
+mockada, polling sem crédito, CORS configurado, logs sanitizados, store
+corrompido/persistente e ausência de secret nas respostas.
