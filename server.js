@@ -83,6 +83,8 @@
 // skin de diamantes p/ amigo (rank_gift_skin, idempotente
 // por reqId) e conjuntos/titulos cosmeticos em profile.shop.
 // MIN_CLIENT_VERSION=211 p/ fila (auth antigo segue ok).
+// v2.35 ZERO ONLINE: st do snapshot = fronteira real do tick
+// (_tickAt), diag de snaps/duplicados/tempo de step por partida.
 // v2.29 CHAT (aditivo; cliente antigo ignora os t novos):
 // chat global do lobby (chat_global/chat_global_sync ->
 // chat_global/chat_global_history/chat_global_presence, so
@@ -367,15 +369,27 @@ class Match {
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
     this._last = Date.now(); this._acc = 0; this._lastSnap = 0;
+    this._tickAt = this._last; this._lastSnapTick = -1; this.diag = { snaps: 0, dupSnaps: 0, maxStepMs: 0 }; // v2.35 ZERO ONLINE
     this.timer = setInterval(() => {
       const now = Date.now();
       this._acc += Math.min(now - this._last, 250); this._last = now;
       let stepped = false;
+      const stepT0 = Date.now();
       while (this._acc >= 1000 / TICK_HZ) {
         this._acc -= 1000 / TICK_HZ;
         try { this.step(1 / TICK_HZ); } catch (e) { console.error('step', e); }
         stepped = true;
         if (this.dead) break;
+      }
+      if (stepped) {
+        // v2.35: instante REAL da fronteira do ultimo tick.
+        // Antes broadcastState usava Date.now()-_acc mesmo fora
+        // do timer (claim/gol/reset): _acc velho deslocava o st
+        // em ate ~16ms e o cliente extrapolava a bola p/ o
+        // ponto errado (correcao = microteleporte).
+        this._tickAt = now - this._acc;
+        const stepMs = Date.now() - stepT0;
+        if (stepMs > this.diag.maxStepMs) this.diag.maxStepMs = stepMs;
       }
       // v1.69: UM snapshot por vez, no maximo ~60/s. Timer
       // atrasado (CPU fraca da Guara) nao cospe 3 estados em
@@ -964,7 +978,8 @@ class Match {
     const koNow = Date.now(); // v2.02: estado da saida de bola
     const koOn = this.koActive && koNow < this.koUntil;
     if (this.koActive && !koOn) this.releaseKickoff('timeout');
-    this.broadcast({ t: 'state', tick: this.tick, st: Math.round(Date.now() - this._acc), // v1.74: instante do estado (fronteira do tick)
+    this.diag.snaps++; if (this.tick === this._lastSnapTick) this.diag.dupSnaps++; this._lastSnapTick = this.tick;
+    this.broadcast({ t: 'state', tick: this.tick, st: Math.round(this._tickAt || Date.now()), // v2.35: fronteira real do tick
       timeLeft: +this.timeLeft.toFixed(2), goldenGoal: this.goldenGoal,
       ko: { side: this.koSide, active: koOn,
             leftMs: koOn ? Math.max(0, this.koUntil - koNow) : 0 },
