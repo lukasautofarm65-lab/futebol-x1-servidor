@@ -44,6 +44,11 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
 
 - `GET /health` — estado de ativação, admin configurado e store.
 - `POST /recarga/charges` — cria/reutiliza cobrança Pix da intenção.
+  Falhas da Cakto (OAuth, recusa, rede ou resposta inválida) retornam
+  HTTP 200 com `ok:false`, `reason`, `caktoStage`, `caktoStatus` quando
+  houver e `caktoError` sanitizado, com CORS; assim o APK mostra o motivo
+  específico em vez de “sem conexão”. Payer/CPF/telefone/e-mail, callback,
+  fingerprint, token e secrets são redigidos do diagnóstico.
 - `GET /recarga/status/:callback` — polling do APK TESTE.
 - `POST /recarga/intents` — registro/reconciliação de intenção; exige
   `x-recarga-key` se `RECARGA_INTENT_CREATE_KEY` estiver configurada.

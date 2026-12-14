@@ -378,7 +378,7 @@ function missingPaymentConfig(cfg) {
   if (!cfg.webhookSecret) missing.push('CAKTO_WEBHOOK_SECRET');
   return missing;
 }
-function safeCaktoErrorText(value, cfg, maxLength) {
+function safeCaktoErrorText(value, cfg, maxLength, extraSensitive) {
   if (Array.isArray(value)) {
     value = value.filter(v => typeof v === 'string' || typeof v === 'number')
       .slice(0, 3).join('; ');
@@ -388,8 +388,9 @@ function safeCaktoErrorText(value, cfg, maxLength) {
     .replace(/\s+/g, ' ').trim();
   if (!text) return null;
   const knownSecrets = [cfg && cfg.clientSecret, cfg && cfg.clientId,
-    cfg && cfg.webhookSecret, cfg && cfg.intentCreateKey]
-    .filter(v => typeof v === 'string' && v.length >= 4)
+    cfg && cfg.webhookSecret, cfg && cfg.intentCreateKey,
+    ...(Array.isArray(extraSensitive) ? extraSensitive : [])]
+    .filter(v => typeof v === 'string' && v.length >= 3)
     .sort((a, b) => b.length - a.length);
   for (const secret of knownSecrets) text = text.split(secret).join('[redigido]');
   text = text
@@ -399,38 +400,40 @@ function safeCaktoErrorText(value, cfg, maxLength) {
       '$1$2[redigido]')
     .replace(/\b\d{3}[.\s]\d{3}[.\s]\d{3}[-\s]\d{2}\b/g, '[cpf]')
     .replace(/\b\d{11}\b/g, '[cpf]')
+    .replace(/(?:\+?55[\s.-]?)?\(?\d{2}\)?[\s.-]?9?\d{4}[\s.-]?\d{4}\b/g, '[telefone]')
+    .replace(/\b\d{10}\b/g, '[telefone]')
     .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, '[email]')
     .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[redigido]')
     .trim();
   if (!text) return null;
   return text.length > maxLength ? text.slice(0, maxLength - 1) + '…' : text;
 }
-function sanitizeCaktoError(data, cfg) {
+function sanitizeCaktoError(data, cfg, extraSensitive) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   const nested = data.error && typeof data.error === 'object' &&
     !Array.isArray(data.error) ? data.error : {};
   let code = safeCaktoErrorText(
     data.code ?? nested.code ??
-      (typeof data.error === 'string' ? data.error : null), cfg, 80);
+      (typeof data.error === 'string' ? data.error : null), cfg, 80, extraSensitive);
   let message = safeCaktoErrorText(
     data.error_description ?? data.detail ?? data.message ??
-      nested.error_description ?? nested.detail ?? nested.message, cfg, 240);
+      nested.error_description ?? nested.detail ?? nested.message, cfg, 240, extraSensitive);
   if (code && !/^[A-Za-z0-9_.:-]+$/.test(code)) {
-    if (!message) message = safeCaktoErrorText(code, cfg, 240);
+    if (!message) message = safeCaktoErrorText(code, cfg, 240, extraSensitive);
     code = null;
   }
   if (message && code && message === code) message = null;
   if (!code && !message) return null;
   return { code: code || null, message: message || null };
 }
-function caktoDiagnosticError(reason, stage, result, cfg) {
+function caktoDiagnosticError(reason, stage, result, cfg, extraSensitive) {
   const err = new Error(reason);
   err.reason = reason;
   err.stage = stage;
   if (result && Number.isInteger(result.status)) {
     err.caktoStatus = result.status;
     err.status = result.status;
-    err.caktoError = sanitizeCaktoError(result.data, cfg);
+    err.caktoError = sanitizeCaktoError(result.data, cfg, extraSensitive);
   }
   return err;
 }
@@ -487,7 +490,8 @@ function createCaktoClient(cfg) {
   }
   async function createPixCharge(intent, payer, fingerprint) {
     const tokenValue = await accessToken();
-    return request(cfg.apiBaseUrl + '/public_api/payments/', {
+    try {
+      return await request(cfg.apiBaseUrl + '/public_api/payments/', {
       method: 'POST',
       headers: {
         authorization: 'Bearer ' + tokenValue,
@@ -508,7 +512,10 @@ function createCaktoClient(cfg) {
         metadata: { sck: intent.callbackToken, utm_source: 'x1_arena_teste' },
         pixExpiresIn: cfg.pixExpiresIn || 900
       })
-    });
+      });
+    } catch (_) {
+      throw caktoDiagnosticError('cakto_indisponivel', 'payments');
+    }
   }
   async function listOffers(productId) {
     const tokenValue = await accessToken();
@@ -618,6 +625,23 @@ function expireIntentIfNeeded(intent, now = Date.now()) {
   return false;
 }
 const chargeLocks = new Map();
+function caktoChargeFailure(reason, stage, source, cfg, sensitive) {
+  // HTTP 200 + ok:false: proxy/CDN não substitui o corpo e o cliente
+  // consegue distinguir recusa da Cakto de falta de conexão.
+  const body = { ok: false, reason, caktoStage: stage };
+  const status = source && Number.isInteger(source.caktoStatus)
+    ? source.caktoStatus
+    : source && Number.isInteger(source.status) ? source.status : null;
+  if (status != null) body.caktoStatus = status;
+  let caktoError = null;
+  if (source && source.data) {
+    caktoError = sanitizeCaktoError(source.data, cfg, sensitive);
+  } else if (source && source.caktoError) {
+    caktoError = sanitizeCaktoError(source.caktoError, cfg, sensitive);
+  }
+  if (caktoError) body.caktoError = caktoError;
+  return { status: 200, body };
+}
 async function createCharge(store, body, cfg, client) {
   if (body.packageId && body.packageId !== PACKAGE.id) {
     return { status: 422, body: { ok: false, reason: 'pacote_invalido' } };
@@ -664,16 +688,23 @@ async function createCharge(store, body, cfg, client) {
   }
   if (chargeLocks.has(intent.callbackToken)) return chargeLocks.get(intent.callbackToken);
   const operation = (async () => {
+    const sensitive = [checked.payer.name, checked.payer.email,
+      checked.payer.phone, checked.payer.docNumber, fingerprint,
+      intent.callbackToken, intent.idempotencyKey];
     let result;
     try {
       result = await client.createPixCharge(intent, checked.payer, fingerprint);
-    } catch (_) {
-      return { status: 502, body: { ok: false, reason: 'cakto_indisponivel' } };
+    } catch (err) {
+      const reason = err && (err.reason === 'cakto_oauth_falhou' ||
+        err.reason === 'cakto_indisponivel') ? err.reason : 'cakto_indisponivel';
+      const stage = err && (err.stage === 'oauth' || err.stage === 'payments')
+        ? err.stage : 'payments';
+      return caktoChargeFailure(reason, stage, err, cfg, sensitive);
     }
     const data = result.data || {};
     if (!result.ok) {
-      return { status: result.status === 429 ? 429 : 502,
-        body: { ok: false, reason: 'cakto_recusou_cobranca' } };
+      return caktoChargeFailure(
+        'cakto_recusou_cobranca', 'payments', result, cfg, sensitive);
     }
     const orderId = String(data.id || '');
     const qrCode = String((data.pix && data.pix.qrCode) || '');
@@ -684,7 +715,8 @@ async function createCharge(store, body, cfg, client) {
         (cfg.productId && productId && productId !== String(cfg.productId)) ||
         (cfg.offerId && offerId && offerId !== String(cfg.offerId)) ||
         !['waiting_payment', 'pending'].includes(String(data.status))) {
-      return { status: 502, body: { ok: false, reason: 'cakto_resposta_invalida' } };
+      return caktoChargeFailure(
+        'cakto_resposta_invalida', 'payments', result, cfg, sensitive);
     }
     intent.orderId = orderId;
     intent.pixQrCode = qrCode;

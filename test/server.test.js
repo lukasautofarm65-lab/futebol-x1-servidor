@@ -320,6 +320,97 @@ async function withServer(cfg, fn) {
         'logs sanitizados sem CPF/secret/callback/chave admin');
     });
 
+    async function chargeFailureScenario(fetchImpl, suffix) {
+      const scenarioCfg = { ...cfg, logger: () => {}, fetchImpl,
+        storeFile: path.join(tmp, 'charge-fail-' + suffix + '.json') };
+      return Server.createCharge(Server.emptyStore(), {
+        intentId: 'intent_fail_' + suffix,
+        callbackToken: 'cb_fail_' + suffix + '_123456',
+        playerId: 'jogador-fail', packageId: 'dia300', payer,
+        fingerprint: 'device-fingerprint-fail'
+      }, scenarioCfg, Server.createCaktoClient(scenarioCfg));
+    }
+    const sensitiveError = 'Maria Silva maria@example.com (11) 99999-9999 ' +
+      '5511999999999 529.982.247-25 52998224725 cb_fail_refused_123456 ' +
+      'device-fingerprint-fail client-secret-ficticio webhook-secret-ficticio ' +
+      'admin-key-ficticia Bearer token-que-nao-pode-vazar';
+    const refusedCharge = await chargeFailureScenario(async url => {
+      if (url.endsWith('/public_api/token/')) {
+        return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
+      }
+      return mockResponse(422, { code: 'banking_not_active',
+        message: 'Conta sem Pix ativo: ' + sensitiveError });
+    }, 'refused');
+    ok(refusedCharge.status === 200 && refusedCharge.body.ok === false &&
+      refusedCharge.body.reason === 'cakto_recusou_cobranca' &&
+      refusedCharge.body.caktoStage === 'payments' &&
+      refusedCharge.body.caktoStatus === 422 &&
+      refusedCharge.body.caktoError.code === 'banking_not_active' &&
+      refusedCharge.body.caktoError.message.includes('Conta sem Pix ativo'),
+      'recusa de cobrança Cakto vira HTTP 200 com diagnóstico');
+    ok(!/Maria Silva|maria@example|99999|529\.982|52998224725|cb_fail|device-fingerprint|client-secret|webhook-secret|admin-key|token-que/.test(JSON.stringify(refusedCharge.body)),
+      'diagnóstico de cobrança não vaza payer/CPF/telefone/token/secret');
+    const oauthCharge = await chargeFailureScenario(async () =>
+      mockResponse(401, { error: 'invalid_client',
+        error_description: 'Autenticação recusada ' + sensitiveError }), 'oauth');
+    ok(oauthCharge.status === 200 && oauthCharge.body.ok === false &&
+      oauthCharge.body.reason === 'cakto_oauth_falhou' &&
+      oauthCharge.body.caktoStage === 'oauth' &&
+      oauthCharge.body.caktoStatus === 401 &&
+      oauthCharge.body.caktoError.code === 'invalid_client' &&
+      !JSON.stringify(oauthCharge.body).includes('Maria Silva'),
+      'falha OAuth na cobrança vira HTTP 200 diagnosticável e sanitizada');
+    const networkCharge = await chargeFailureScenario(async url => {
+      if (url.endsWith('/public_api/token/')) {
+        return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
+      }
+      throw new Error('rede caiu ' + sensitiveError);
+    }, 'network');
+    ok(networkCharge.status === 200 && networkCharge.body.ok === false &&
+      networkCharge.body.reason === 'cakto_indisponivel' &&
+      networkCharge.body.caktoStage === 'payments' &&
+      !('caktoStatus' in networkCharge.body) &&
+      !JSON.stringify(networkCharge.body).includes('Maria Silva'),
+      'rede da Cakto na cobrança vira HTTP 200 indisponível sanitizado');
+    const invalidCharge = await chargeFailureScenario(async url => {
+      if (url.endsWith('/public_api/token/')) {
+        return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
+      }
+      return mockResponse(201, { id: 'order-sem-qr', status: 'waiting_payment',
+        amount: '10.00', code: 'missing_qr', message: 'Sem QR ' + sensitiveError });
+    }, 'invalid');
+    ok(invalidCharge.status === 200 && invalidCharge.body.ok === false &&
+      invalidCharge.body.reason === 'cakto_resposta_invalida' &&
+      invalidCharge.body.caktoStage === 'payments' &&
+      invalidCharge.body.caktoStatus === 201 &&
+      invalidCharge.body.caktoError.code === 'missing_qr' &&
+      !JSON.stringify(invalidCharge.body).includes('Maria Silva'),
+      'resposta Cakto inválida vira HTTP 200 diagnosticável e sanitizada');
+    const corsFailCfg = { ...cfg, logger: () => {},
+      storeFile: path.join(tmp, 'charge-cors-fail.json'),
+      fetchImpl: async url => {
+        if (url.endsWith('/public_api/token/')) {
+          return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
+        }
+        return mockResponse(403, { code: 'payments_forbidden',
+          message: 'Sem permissão de pagamentos' });
+      } };
+    await withServer(corsFailCfg, async base => {
+      const res = await fetch(base + '/recarga/charges', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'null',
+          'x-recarga-key': 'admin-key-ficticia' },
+        body: JSON.stringify({ intentId: 'intent_cors_fail',
+          callbackToken: 'cb_cors_fail_123456', playerId: 'jogador-cors',
+          packageId: 'dia300', payer, fingerprint: 'device-fingerprint-cors' })
+      });
+      const body = await res.json();
+      ok(res.status === 200 && body.ok === false &&
+        body.reason === 'cakto_recusou_cobranca' && body.caktoStatus === 403 &&
+        res.headers.get('access-control-allow-origin') === 'https://teste.example',
+        'falha Cakto no endpoint chega ao cliente com CORS, sem virar sem conexão');
+    });
+
     const oauthFailCfg = {
       ...cfg,
       storeFile: path.join(tmp, 'oauth-fail-store.json'),
