@@ -47,6 +47,9 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
 - `GET /recarga/status/:callback` — polling do APK TESTE.
 - `POST /recarga/intents` — registro/reconciliação de intenção; exige
   `x-recarga-key` se `RECARGA_INTENT_CREATE_KEY` estiver configurada.
+- `GET /admin/offers-page` — página administrativa simples para Lucas
+  digitar a senha admin no navegador e descobrir o offer ID sem mandar a
+  senha no chat. A senha não é salva em `localStorage`/`sessionStorage`.
 - `GET /admin/cakto/offers` — diagnóstico protegido para descobrir o
   offer ID; exige `x-recarga-key` igual a `RECARGA_INTENT_CREATE_KEY`.
   Não gera cobrança e não expõe secret/token.
@@ -120,16 +123,17 @@ Cakto e a chave tiver escopo de pedidos funcionando.
 
 2. **Descobrir o offer ID sem gerar cobrança**
    - Com `CAKTO_CLIENT_ID`, `CAKTO_CLIENT_SECRET` e
-     `RECARGA_INTENT_CREATE_KEY` já no servidor, chamar do PC/terminal:
+     `RECARGA_INTENT_CREATE_KEY` já no servidor, abrir no navegador:
 
-   ```bash
-   curl -H "x-recarga-key: COLE_A_CHAVE_ADMIN_AQUI" \
-     https://SEU-SERVICO-TESTE/admin/cakto/offers
+   ```text
+   https://SEU-SERVICO-TESTE/admin/offers-page
    ```
 
-   - A resposta lista ofertas ativas do produto já sanitizadas e traz
-     `recommendedOfferId` quando houver uma oferta ativa de R$ 10,00
-     padrão/única.
+   - Digitar a senha admin colocada em `RECARGA_INTENT_CREATE_KEY` e
+     clicar em **Buscar oferta**. A página chama
+     `GET /admin/cakto/offers` com header `x-recarga-key`, mostra o
+     `recommendedOfferId`, lista as ofertas sanitizadas e tem botão para
+     copiar o offer ID. A senha não fica salva no navegador.
    - Conferir nome/preço/status. Copiar `recommendedOfferId` para
      `CAKTO_OFFER_ID_DIA300` na Guara e redeployar/reiniciar.
    - Não usar o slug do checkout como offer ID sem essa confirmação.

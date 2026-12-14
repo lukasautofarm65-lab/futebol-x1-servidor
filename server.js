@@ -672,6 +672,137 @@ function sendJson(res, status, body, cfg) {
   });
   res.end(raw);
 }
+const ADMIN_OFFERS_PAGE = `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>X1 ARENA TESTE — buscar offer ID</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { margin: 0; background: #071426; color: #f4f7fb; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 28px; margin: 0 0 10px; }
+  p { color: #c7d3e6; line-height: 1.5; }
+  label { display: block; font-weight: 700; margin: 24px 0 8px; }
+  input { box-sizing: border-box; width: 100%; padding: 14px; border: 1px solid #35527a;
+    border-radius: 10px; background: #101827; color: #fff; font-size: 16px; }
+  button { margin-top: 14px; padding: 13px 18px; border: 0; border-radius: 10px;
+    background: #087bff; color: #fff; font-size: 16px; font-weight: 800; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  #copy { background: #f5b832; color: #171106; }
+  #status { min-height: 24px; font-weight: 700; }
+  #result { display: none; margin-top: 24px; padding: 18px; border: 1px solid #35527a;
+    border-radius: 14px; background: #0b1b33; }
+  pre { overflow: auto; padding: 14px; border-radius: 10px; background: #050d1a;
+    color: #d9e7ff; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .hint { font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Buscar offer ID da Cakto</h1>
+  <p>Digite a senha admin que você colocou em
+    <strong>RECARGA_INTENT_CREATE_KEY</strong> na Guara. Ela é enviada somente
+    para este servidor, não fica salva nesta página e não gera cobrança.</p>
+  <form id="form" autocomplete="off">
+    <label for="key">Senha admin do servidor de teste</label>
+    <input id="key" name="key" type="password" autocomplete="off"
+      autocapitalize="none" spellcheck="false" required>
+    <button id="search" type="submit">Buscar oferta</button>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <section id="result" aria-live="polite">
+    <label for="offerId">Offer ID recomendado</label>
+    <input id="offerId" type="text" readonly>
+    <button id="copy" type="button">Copiar offer ID</button>
+    <p class="hint">Depois cole esse valor em
+      <strong>CAKTO_OFFER_ID_DIA300</strong> nas variáveis da Guara.</p>
+    <h2>Ofertas encontradas</h2>
+    <pre id="offers"></pre>
+  </section>
+</main>
+<script>
+(function () {
+  var form = document.getElementById('form');
+  var keyInput = document.getElementById('key');
+  var searchButton = document.getElementById('search');
+  var status = document.getElementById('status');
+  var result = document.getElementById('result');
+  var offerInput = document.getElementById('offerId');
+  var offersBox = document.getElementById('offers');
+  var copyButton = document.getElementById('copy');
+
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var key = keyInput.value;
+    if (!key) return;
+    searchButton.disabled = true;
+    status.textContent = 'Buscando ofertas na Cakto...';
+    result.style.display = 'none';
+    try {
+      var response = await fetch('/admin/cakto/offers', {
+        method: 'GET',
+        headers: { 'x-recarga-key': key },
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer'
+      });
+      var data = await response.json().catch(function () { return {}; });
+      if (!response.ok || !data.ok) {
+        status.textContent = response.status === 401
+          ? 'Senha admin incorreta. Confira a senha colocada na Guara.'
+          : 'Não consegui buscar as ofertas agora. Tente novamente.';
+        return;
+      }
+      offerInput.value = data.recommendedOfferId || '';
+      offersBox.textContent = JSON.stringify(data.offers || [], null, 2);
+      result.style.display = 'block';
+      status.textContent = data.recommendedOfferId
+        ? 'Oferta encontrada. Copie o offer ID recomendado.'
+        : 'Ofertas encontradas, mas nenhuma foi recomendada automaticamente.';
+      copyButton.disabled = !data.recommendedOfferId;
+    } catch (error) {
+      status.textContent = 'Falha de conexão com o servidor de teste.';
+    } finally {
+      keyInput.value = '';
+      searchButton.disabled = false;
+    }
+  });
+
+  copyButton.addEventListener('click', async function () {
+    if (!offerInput.value) return;
+    try {
+      await navigator.clipboard.writeText(offerInput.value);
+      status.textContent = 'Offer ID copiado.';
+    } catch (error) {
+      offerInput.focus();
+      offerInput.select();
+      status.textContent = 'Selecione o offer ID e copie manualmente.';
+    }
+  });
+})();
+</script>
+</body>
+</html>`;
+function sendAdminOffersPage(res) {
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': Buffer.byteLength(ADMIN_OFFERS_PAGE),
+    'cache-control': 'no-store, no-cache, must-revalidate, private',
+    pragma: 'no-cache',
+    expires: '0',
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; " +
+      "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; " +
+      "form-action 'none'; frame-ancestors 'none'",
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=()'
+  });
+  res.end(ADMIN_OFFERS_PAGE);
+}
 function clientIp(req, cfg) {
   if (cfg && cfg.trustProxy) {
     const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
@@ -699,7 +830,7 @@ function createRateLimiter(limit, windowMs) {
 function routeLabel(method, pathname) {
   if (pathname.startsWith('/recarga/status/')) return method + ' /recarga/status/:callback';
   const known = ['/', '/health', '/recarga/charges', '/recarga/intents',
-    '/admin/cakto/offers', '/webhooks/cakto'];
+    '/admin/offers-page', '/admin/cakto/offers', '/webhooks/cakto'];
   return method + ' ' + (known.includes(pathname) ? pathname : '/desconhecida');
 }
 function createServer(cfg = configFromEnv()) {
@@ -707,6 +838,7 @@ function createServer(cfg = configFromEnv()) {
   const client = createCaktoClient(cfg);
   const chargeLimiter = createRateLimiter(10, 60 * 1000);
   const statusLimiter = createRateLimiter(180, 60 * 1000);
+  const adminLimiter = createRateLimiter(20, 5 * 60 * 1000);
   const server = http.createServer((req, res) => {
     const started = Date.now();
     const url = new URL(req.url, 'http://localhost');
@@ -781,7 +913,15 @@ function createServer(cfg = configFromEnv()) {
             diamonds: PACKAGE.diamonds, priceCents: PACKAGE.priceCents,
             checkoutUrl: checkoutUrl(cfg.checkoutUrl, intent.callbackToken) });
         }
+        if (req.method === 'GET' && url.pathname === '/admin/offers-page') {
+          status = 200;
+          return sendAdminOffersPage(res);
+        }
         if (req.method === 'GET' && url.pathname === '/admin/cakto/offers') {
+          if (!adminLimiter(clientIp(req, cfg))) {
+            status = 429;
+            return sendJson(res, status, { ok: false, reason: 'rate_limit' }, cfg);
+          }
           if (!cfg.intentCreateKey) {
             status = 503;
             return sendJson(res, status, { ok: false,
@@ -871,5 +1011,5 @@ module.exports = { PACKAGE, configFromEnv, emptyStore, loadStore, saveStore,
   storeStatus, createIntent, registerClientIntent,
   processWebhook, reconcileOrphanWebhooks, validCallbackToken, validatePayer,
   missingPaymentConfig, createCaktoClient, createCharge, diagnoseOffers,
-  sanitizeOffer, expireIntentIfNeeded,
+  sanitizeOffer, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
   verifySignature, balanceFor, checkoutUrl, createServer };

@@ -123,6 +123,32 @@ async function withServer(cfg, fn) {
       ok(withKey.headers.get('access-control-allow-origin') ===
         'https://teste.example', 'CORS usa origem configurada');
 
+      const pageRes = await fetch(base + '/admin/offers-page');
+      const page = await pageRes.text();
+      ok(pageRes.status === 200 &&
+        pageRes.headers.get('content-type').includes('text/html') &&
+        page.includes('type="password"') &&
+        page.includes('Buscar oferta') &&
+        page.includes("fetch('/admin/cakto/offers'") &&
+        page.includes("'x-recarga-key': key") &&
+        page.includes('recommendedOfferId') &&
+        page.includes('Copiar offer ID'),
+        'página admin busca oferta com senha sem expor formulário inseguro');
+      ok(pageRes.headers.get('cache-control').includes('no-store') &&
+        pageRes.headers.get('content-security-policy').includes("default-src 'none'") &&
+        pageRes.headers.get('content-security-policy').includes("connect-src 'self'") &&
+        pageRes.headers.get('x-frame-options') === 'DENY' &&
+        pageRes.headers.get('referrer-policy') === 'no-referrer' &&
+        pageRes.headers.get('x-content-type-options') === 'nosniff',
+        'página admin tem headers de segurança e no-store');
+      ok(!page.includes('localStorage') &&
+        !page.includes('sessionStorage') &&
+        !page.includes('console.log') &&
+        !page.includes('admin-key-ficticia') &&
+        !page.includes('client-secret-ficticio') &&
+        page.includes("keyInput.value = ''"),
+        'página admin não salva/loga chave nem expõe secrets');
+
       const body = { intentId: 'intent_http123', callbackToken: 'cb_http1234567',
         playerId: 'jogador1', packageId: 'dia300', payer,
         fingerprint: 'device-fingerprint-1' };
