@@ -306,6 +306,11 @@ class Match {
     this.koActive = true;
     this.koUntil = Date.now() + 5000;
     this.goalEvents = []; // p/ registro da partida ranqueada
+    // v2.24 SEQUENCIA DE GOL profissional: estado unico
+    // CELEBRATING por exatamente 2s — bola parada dentro da
+    // rede, relogio pausado, sem chute/deteccao; depois
+    // RESETTING (resetPositions) e READY (saida de bola).
+    this.goalSeq = null;
     this.endReason = null;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
@@ -397,6 +402,39 @@ class Match {
   step(dt) {
     if (this.dead || this.ended) return;
     this.tick++;
+    // v2.24: durante a comemoracao (2s) a bola fica PARADA
+    // dentro da rede na posicao que entrou, o relogio da
+    // partida PAUSA (profissional, igual offline) e nenhum
+    // input/chute/deteccao roda — um temporizador so.
+    if (this.goalSeq) {
+      const gs = this.goalSeq;
+      gs.t -= dt;
+      this.ball.x = gs.ballX; this.ball.y = gs.ballY;
+      this.ball.vx = 0; this.ball.vy = 0;
+      for (const p of this.players) {
+        p.vx *= 0.82; p.vy *= 0.82;
+        if (Math.hypot(p.vx, p.vy) < 4) { p.vx = 0; p.vy = 0; }
+        p.x += p.vx * dt; p.y += p.vy * dt; clampPlayer(p);
+        p.kickCd = Math.max(0, p.kickCd - dt);
+        p.passCd = Math.max(0, p.passCd - dt);
+        if (p.pendingAck > p.ack) p.ack = p.pendingAck;
+        // aperto durante a comemoracao nao herda p/ o kickoff
+        p.kickResolved = p.kickPresses; p.passResolved = p.passPresses;
+        p.kickLatch = 0; p.passLatch = 0;
+      }
+      this.separatePair();
+      if (gs.t <= 0) {
+        this.goalSeq = null; // RESETTING -> READY
+        if (gs.golden) { this.endMatch('golden_goal'); return; }
+        this.resetPositions(gs.koSide);
+        this.squeezeT = 0;
+        this.broadcast({ t: 'kickoff_reset', koSide: gs.koSide,
+                         scorer: gs.scorer, tick: this.tick, st: Date.now() });
+        this.broadcastState();
+        this._lastSnap = Date.now();
+      }
+      return;
+    }
     // v1.75 RELOGIO AUTORITATIVO: antes cada celular contava o
     // tempo local (inicio defasado pelo transito, congelava em
     // background), o gol de ouro nunca encerrava e a sala
@@ -618,14 +656,21 @@ class Match {
         if (eq && COSMETIC_CATALOG[eq] && COSMETIC_CATALOG[eq].type === 'celebration')
           scorerCelebration = eq;
       } catch (_) {}
+      // v2.24: gol confirmado 1x -> CELEBRATING 2s com a bola
+      // parada na rede (posicao exata da entrada). O reset p/
+      // o centro so acontece ao fim da sequencia (step acima);
+      // gol de ouro comemora 2s e so entao encerra.
+      this.ball.vx = 0; this.ball.vy = 0;
+      this.goalSeq = { state: 'CELEBRATING', scorer, koSide: nextKoSide,
+        celebration: scorerCelebration, golden: this.goldenGoal,
+        t: 2.0, ballX: this.ball.x, ballY: this.ball.y };
       this.broadcast({ t: 'goal', scorer, score: this.score, koSide: nextKoSide,
-                       celebration: scorerCelebration,
+                       celebration: scorerCelebration, celebDur: 2.0,
+                       ball: { x: +this.ball.x.toFixed(1), y: +this.ball.y.toFixed(1), vx: 0, vy: 0 },
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
-      if (this.goldenGoal) { this.endMatch('golden_goal'); return; }
-      this.resetPositions(nextKoSide);
-      this.squeezeT = 0;
-      this.broadcastState(); // v1.73: meio de campo na hora, sem esperar o snapshot
+      this.broadcastState();
       this._lastSnap = Date.now();
+      return;
     }
     // v1.98 separacao final = resolveContacts do cliente:
     // corpos, bola, clamp da bola, repetido 4x, e a ultima
@@ -725,6 +770,10 @@ class Match {
         ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
                 vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
       this.broadcastState(); };
+    if (this.goalSeq) { // v2.24: sem chute na comemoracao (resolve o id)
+      if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
+      else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
+      return reject(); }
     const isPass = msg.power === 350;
     if (!isPass && msg.power !== 640) return reject();
     const id = msg.id | 0;
@@ -828,6 +877,11 @@ class Match {
                                          ix: +(p.input.x||0).toFixed(3), iy: +(p.input.y||0).toFixed(3),
                                          kh: !!p.input.kh, ph: !!p.input.ph,
                                          ack: p.ack || 0 })),
+      goalSeq: this.goalSeq ? { scorer: this.goalSeq.scorer,
+        t: +Math.max(0, this.goalSeq.t).toFixed(2),
+        celebration: this.goalSeq.celebration, golden: this.goalSeq.golden,
+        koSide: this.goalSeq.koSide,
+        ball: { x: +this.goalSeq.ballX.toFixed(1), y: +this.goalSeq.ballY.toFixed(1) } } : null,
       score: this.score });
   }
   clampBallInside(gy0, gy1) {
@@ -3701,7 +3755,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   WALLET_FLOOR, applyWalletFloor,
-  rankedDb: () => rankedDb };
+  rankedDb: () => rankedDb, Match }; // v2.24 teste sequencia de gol
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {
   for (const room of rooms.values()) if (room.match) room.match.destroy();
