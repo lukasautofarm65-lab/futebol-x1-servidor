@@ -1060,7 +1060,25 @@ function achievementMet(id, p) {
 const MIN_CLIENT_VERSION = 212; // v2.12 loja reconstruida
 const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
   5 * 60 * 1000); // env so p/ teste/ajuste operacional
-const START_COINS = 340, START_DIAMONDS = 20;
+// Ordem de Lucas (2026-12-14): toda conta que entrar fica com
+// no minimo 10.000 de ouro e 10.000 de diamantes. Conta nova
+// ja nasce no piso; conta existente e completada ate o piso a
+// cada entrada (auth), sem reduzir quem tiver mais. Compras
+// debitam normalmente durante a sessao; ao entrar de novo o
+// piso e reaplicado. Idempotente: nunca credita alem do piso.
+const WALLET_FLOOR = 10000;
+const START_COINS = WALLET_FLOOR, START_DIAMONDS = WALLET_FLOOR;
+function applyWalletFloor(player) {
+  let changed = false;
+  if (!Number.isFinite(player.coins) || player.coins < WALLET_FLOOR) {
+    player.coins = WALLET_FLOOR; changed = true;
+  }
+  if (!Number.isFinite(player.diamonds) ||
+      player.diamonds < WALLET_FLOOR) {
+    player.diamonds = WALLET_FLOOR; changed = true;
+  }
+  return changed;
+}
 // v2.06: 30 skins so diamantes + 10 so ouro + Mestre fora de
 // venda. Ids legados preservados (neon/ouro/fogo/branco/
 // listras): quem ja tinha continua tendo, sem tirar nada.
@@ -2368,6 +2386,9 @@ function attachAccount(client, player) {
   client.name = player.name;
 }
 function sendAuthOk(client, player, extra) {
+  // Piso de carteira a cada entrada (token, recuperacao,
+  // conta nova, Google e codigo passam todos por aqui).
+  if (applyWalletFloor(player)) saveRankedDb();
   wsSend(client.socket, Object.assign({ t: 'rank_auth_ok',
     playerId: player.id, googleEnabled: GOOGLE_CONFIGURED,
     minClientVersion: MIN_CLIENT_VERSION, // v2.04
@@ -3661,6 +3682,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   COSMETIC_CATALOG, COSMETIC_TYPES, COSMETIC_DEFAULTS,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
+  WALLET_FLOOR, applyWalletFloor,
   rankedDb: () => rankedDb };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {

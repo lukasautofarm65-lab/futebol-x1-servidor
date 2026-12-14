@@ -265,3 +265,13 @@ servidor nem expostos a outros jogadores.
 - Diamantes com dinheiro real: NÃO existe compra. Categoria no
   cliente é vitrine bloqueada EM BREVE, sem handler no servidor.
 - MIN_CLIENT_VERSION=212.
+
+## Piso de carteira 10.000/10.000 (2026-12-14)
+Ordem de Lucas: toda conta que entrar fica com no mínimo
+10.000 moedas de ouro e 10.000 diamantes. Conta nova nasce
+no piso; existente é completada até o piso a cada entrada
+(sendAuthOk cobre token/recuperação/nova/Google/código), sem
+reduzir saldo maior e sem creditar além do piso. Compras
+debitam normalmente; reentrada reaplica o piso. Teste:
+test-wallet-floor.js (12/12). Redeploy na Guara trial pode
+zerar contas; na próxima entrada o piso é reaplicado.

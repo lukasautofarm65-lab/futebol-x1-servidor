@@ -203,8 +203,13 @@ function makePlayer(o){const now=Date.now();return Object.assign({
   const b=new Client(port,'B');await b.connect();
   m=await ask(b,{t:'rank_auth',name:'Beto212',playerId:'p_b',token:'tok-b',clientVersion:212},
    x=>x.t==='rank_auth_ok'||x.t==='rank_error');
+  // piso 10k/10k (2026-12-14): conta pobre entra completada,
+  // entao a compra que antes era 'insufficient' agora debita.
+  check('piso 10k na entrada da conta pobre',m.profile.coins===10000&&m.profile.diamonds===10000,
+   m.profile.coins+'/'+m.profile.diamonds);
   m=await ask(b,{t:'rank_buy_item',item:'ball_classica'},isWalletOrError);
-  check('saldo insuficiente bloqueia',m.t==='rank_error'&&m.code==='insufficient');
+  check('compra com piso debita (250-cashback50)',m.t==='rank_wallet'&&m.profile.coins===9800,
+   m.profile&&String(m.profile.coins));
   a.close();b.close();
  }finally{srv.kill('SIGTERM');}
  if(srvErr)console.log('srv stderr:',srvErr.slice(0,400));
