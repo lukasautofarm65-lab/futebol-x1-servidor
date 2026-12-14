@@ -698,7 +698,7 @@ function createRateLimiter(limit, windowMs) {
 }
 function routeLabel(method, pathname) {
   if (pathname.startsWith('/recarga/status/')) return method + ' /recarga/status/:callback';
-  const known = ['/health', '/recarga/charges', '/recarga/intents',
+  const known = ['/', '/health', '/recarga/charges', '/recarga/intents',
     '/admin/cakto/offers', '/webhooks/cakto'];
   return method + ' ' + (known.includes(pathname) ? pathname : '/desconhecida');
 }
@@ -731,7 +731,7 @@ function createServer(cfg = configFromEnv()) {
           });
           return res.end();
         }
-        if (req.method === 'GET' && url.pathname === '/health') {
+        if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
           const missing = missingPaymentConfig(cfg);
           status = 200;
           return sendJson(res, status, { ok: true,
