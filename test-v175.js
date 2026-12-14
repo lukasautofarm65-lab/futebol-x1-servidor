@@ -91,7 +91,7 @@ async function main() {
     await B.waitFor(m => m.t === 'matched');
     await sleep(300);
     let st = A.lastState();
-    check('state traz relogio do servidor', typeof st.timeLeft === 'number' && st.timeLeft < 4,
+    check('state traz relogio do servidor (pausado na contagem v2.30)', typeof st.timeLeft === 'number' && st.timeLeft <= 4,
       'timeLeft=' + st.timeLeft);
 
     // A corre ate a bola

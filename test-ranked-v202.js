@@ -467,12 +467,12 @@ async function mainTests() {
     check('barreira de saida: adversario nao invade meio/circulo (r=84)',
       blocked && early.some(st => st.ko && st.ko.active && st.ko.side === koSide),
       'koSide=' + koSide + ' estados=' + early.length);
-    const waitTimeout = 5600 - (Date.now() - tMatched);
+    const waitTimeout = 3600 - (Date.now() - tMatched); // v2.30 contagem 3s
     if (waitTimeout > 0) await sleep(waitTimeout);
     const late = alice.states().filter(st => !st.ko.active);
     const crossed = alice.states().some(st => koSide === 0
       ? st.players[oppSide].x < 560 : st.players[oppSide].x > 500);
-    check('barreira libera apos timeout de 5s', late.length > 0 && crossed);
+    check('barreira libera apos timeout de 3s (v2.30)', late.length > 0 && crossed);
     stopOpp(); stopKo();
     alice.clear(); bob.clear();
     bob.send({ t: 'leave_room' });
@@ -497,7 +497,7 @@ async function mainTests() {
     alice.send({ t: 'leave_room' });
     await sleep(200);
 
-    // --- casual: barreira libera no toque; pontos intactos ---
+    // --- casual: barreira dura 3s completos (v2.30); pontos intactos ---
     alice.clear(); bob.clear();
     alice.send({ t: 'create_room', visibility: 'public', name: 'Alice' });
     const roomMsg = await alice.waitFor(m => m.t === 'room');
@@ -514,12 +514,15 @@ async function mainTests() {
     const cOpp = cAlice.koSide === 0 ? bob : alice;
     const cOppSide = 1 - cAlice.koSide;
     alice.clear();
-    let stop1 = drive(cKo, cAlice.koSide === 0 ? 1 : -1, 0);
+    let ok2200 = false;
+    let stop1 = drive(cKo, 0, -1); // v2.30: sai da lane sem empurrar a bola p/ gol
     let stop2 = drive(cOpp, 0, 0);
     await sleep(2200);
+    ok2200 = alice.states().every(st => !st.ko || st.ko.active);
+    await sleep(1400); // total 3,6s > contagem de 3s
     stop1(); stop2();
-    check('barreira libera no primeiro toque de quem sai',
-      alice.states().some(st => st.ko && !st.ko.active));
+    check('barreira dura 3s completos e libera no timeout (v2.30)',
+      ok2200 && alice.states().some(st => st.ko && !st.ko.active));
     alice.clear();
     stop1 = drive(cOpp, cOppSide === 0 ? 1 : -1, 0);
     stop2 = drive(cKo, 0, -1); // quem saiu sai da lane p/ nao bloquear o corpo

@@ -83,6 +83,14 @@
 // skin de diamantes p/ amigo (rank_gift_skin, idempotente
 // por reqId) e conjuntos/titulos cosmeticos em profile.shop.
 // MIN_CLIENT_VERSION=211 p/ fila (auth antigo segue ok).
+// v2.29 CHAT (aditivo; cliente antigo ignora os t novos):
+// chat global do lobby (chat_global/chat_global_sync ->
+// chat_global/chat_global_history/chat_global_presence, so
+// quem esta fora de sala) e chat da sala/partida (chat_match/
+// chat_match_sync -> chat_match/chat_match_history, so os 2
+// participantes da sala). Historico recente em memoria (50),
+// anti-spam por conexao, max 200 chars, palavroes mascarados
+// (maskProfanity v2.04), nickname sempre do servidor.
 // v2.27 PERFORMANCE (sem mudar fisica/autoridade/ranked/sync/
 // protocolo): broadcastRooms coalescido (max 1/300ms, hello
 // direto, disconnect sem sala nao broadcast), frame WS montado
@@ -120,7 +128,8 @@ const KICK_DISPUTE_MS = 70; // v1.98 auditoria: janela da disputa simultanea.
   // bloquear a interceptacao reativa: reagir, apertar e o claim
   // chegar leva bem mais que 70ms, e a bola chutada a 640px/s ja
   // andou ~45px — segundo toque apos a janela funciona normal.
-const BTN_COOLDOWN = 0.045; // mesmo cooldown por botao do offline
+const BTN_COOLDOWN = 0.045;
+const KO_COUNTDOWN_MS = 3000; // v2.30: barreira de saida = contagem 3,2,1,VAI (nunca infinita) // mesmo cooldown por botao do offline
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
 const WALL_REST = 0.88, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
 const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
@@ -341,12 +350,13 @@ class Match {
     this.lastKickAt = 0; this.lastKickSide = -1; // v1.98: ultimo disparo (disputa)
     this._lastRejectSnap = 0; // v2.27: snapshot corretivo do kick_reject coalescido
     this.dead = false;
-    // v2.02 SAIDA DE BOLA online (regra de partida, casual e
-    // ranqueada): sorteio inicial, barreira de 5s p/ o adversario
-    // (clampKickoff), libera no 1o toque/chute de quem sai.
+    // v2.30 SAIDA DE BOLA online: sorteio inicial, barreira de
+    // EXATAMENTE 3s (contagem 3,2,1,VAI nos clientes) p/ o
+    // adversario; libera antes no 1o toque/chute de quem sai e
+    // SEMPRE aos 3s (timeout no step, nunca infinita).
     this.koSide = crypto.randomInt(2);
     this.koActive = true;
-    this.koUntil = Date.now() + 5000;
+    this.koUntil = Date.now() + KO_COUNTDOWN_MS;
     this.goalEvents = []; // p/ registro da partida ranqueada
     // v2.24 SEQUENCIA DE GOL profissional: estado unico
     // CELEBRATING por exatamente 2s — bola parada dentro da
@@ -391,18 +401,18 @@ class Match {
       p.input = keep[i].input; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
     this.lastKickAt = 0; this.lastKickSide = -1; // saida de bola: nova disputa
-    // v2.02: quem sofreu o gol sai com a bola; barreira reativa 5s
+    // v2.30: quem sofreu o gol sai; barreira/contagem de 3s
     if (nextKoSide === 0 || nextKoSide === 1) this.koSide = nextKoSide;
     this.koActive = true;
-    this.koUntil = Date.now() + 5000;
+    this.koUntil = Date.now() + KO_COUNTDOWN_MS;
   }
-  // v2.02 BARREIRA DE SAIDA (espelha o clampPlayerBounds offline):
+  // v2.30 BARREIRA DE SAIDA (espelha o clampPlayerBounds offline):
   // adversario nao entra no meio-campo da saida nem no circulo
-  // central r=84 ate o 1o toque/chute de quem sai ou 5s. Nao muda
+  // central r=84 ate o 1o toque/chute de quem sai ou 3s. Nao muda
   // nenhuma constante de fisica; so limita posicao do adversario.
   clampKickoff(p, side) {
     if (!this.koActive || side === this.koSide) return;
-    if (Date.now() > this.koUntil) { this.koActive = false; return; }
+    if (Date.now() >= this.koUntil) { this.releaseKickoff('timeout'); return; }
     if (this.koSide === 0) {
       if (p.x < W / 2 + PLAYER_R) { p.x = W / 2 + PLAYER_R; if (p.vx < 0) p.vx = 0; }
     } else {
@@ -418,6 +428,19 @@ class Match {
       const vn = p.vx * nx + p.vy * ny;
       if (vn < 0) { p.vx -= vn * nx; p.vy -= vn * ny; }
     }
+  }
+  // v2.30: restante da contagem (ms) e liberacao garantida.
+  // releaseKickoff e o UNICO caminho de queda da barreira:
+  // avisa os dois (VAI sincronizado) 1x so.
+  koLeftMs(nowMs) {
+    return this.koActive ? Math.max(0, this.koUntil - (nowMs || Date.now())) : 0;
+  }
+  releaseKickoff(why) {
+    if (!this.koActive) return false;
+    this.koActive = false;
+    this.broadcast({ t: 'kickoff_release', koSide: this.koSide, why,
+                     tick: this.tick, st: Date.now() });
+    return true;
   }
   // v1.98 DISPUTA SIMULTANEA: dois claims validos do mesmo
   // instante disparavam os dois e o ultimo a chegar vencia (a
@@ -471,18 +494,26 @@ class Match {
         this.resetPositions(gs.koSide);
         this.squeezeT = 0;
         this.broadcast({ t: 'kickoff_reset', koSide: gs.koSide,
-                         scorer: gs.scorer, tick: this.tick, st: Date.now() });
+                         scorer: gs.scorer, koMs: KO_COUNTDOWN_MS,
+                         tick: this.tick, st: Date.now() });
         this.broadcastState();
         this._lastSnap = Date.now();
       }
       return;
     }
+    // v2.30: timeout GARANTIDO da barreira no step (nao depende
+    // de clamp/broadcast/reconexao): aos 3s libera geral.
+    if (this.koActive && Date.now() >= this.koUntil)
+      this.releaseKickoff('timeout');
     // v1.75 RELOGIO AUTORITATIVO: antes cada celular contava o
     // tempo local (inicio defasado pelo transito, congelava em
     // background), o gol de ouro nunca encerrava e a sala
     // ficava presa em "playing" p/ sempre. Agora o servidor
     // manda no relogio, no gol de ouro e no fim.
-    if (!this.goldenGoal) {
+    // v2.30: relogio da partida PAUSA durante a contagem de
+    // saida (3s), igual offline — ninguem perde tempo de jogo
+    // esperando a barreira; volta a contar no VAI/toque.
+    if (!this.goldenGoal && !this.koActive) {
       this.timeLeft -= dt;
       if (this.timeLeft <= 0) {
         this.timeLeft = 0;
@@ -611,8 +642,8 @@ class Match {
         else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
           p.kickResolved = p.kickPresses; p.kickClaimId = p.kickPresses; }
         firedThisTick = true; this.noteKick(i, nowMs); // v1.98 disputa
-        if (i === this.koSide) this.koActive = false; // v2.02: 1o chute da saida libera
-        this.broadcastKick(i, Math.round(eff)); // v1.73: aviso imediato aos dois
+        // v2.30: chute de quem sai NAO derruba a barreira — 3s completos
+        this.broadcastKick(i, Math.round(eff), isPass ? p.passPresses : p.kickPresses); // v1.73 aviso; id do aperto p/ o cliente desarmar o armado certo
       }
     }
     // corpo a corpo roda nos sub-passos (collidePair offline)
@@ -719,11 +750,9 @@ class Match {
     // palavra e dos corpos. Antes era so resolveBodies(false),
     // que podia empurrar um jogador p/ dentro da bola e o
     // estado enviado penetrava jogador x bola.
-    // v2.02: bola saiu do centro = saida em jogo, barreira cai
-    // (o toque/chute de quem sai ja desativa antes; isto cobre
-    // qualquer outro contato que ponha a bola em movimento)
-    if (this.koActive && Math.hypot(b.x - W / 2, b.y - H / 2) > 2)
-      this.koActive = false;
+    // v2.30: barreira de saida dura os 3s completos da contagem
+    // (quem sai se move/chuta livre; adversario so cruza no VAI)
+    // v2.30: bola em jogo nao derruba a barreira antes dos 3s
     for (let k = 0; k < 4; k++) {
       this.separatePair();
       for (const p of this.players) this.separateBallShared(p);
@@ -780,14 +809,14 @@ class Match {
       c.vx += jt * tx; c.vy += jt * ty;
     }
   }
-  broadcastKick(side, power) {
+  broadcastKick(side, power, id) {
     const b = this.ball;
     // v1.74: tick fracionario = fase real do relogio do servidor
     // no instante do evento (a bola do claim ja vem avancada ate
     // "agora"); o cliente extrapola o horizonte a partir dai sem
     // erro de ate 1 tick.
     const phase = Math.min(1.5, (this._acc + (Date.now() - this._last)) / (1000 / TICK_HZ));
-    this.broadcast({ t: 'kick', side, power, st: Date.now(),
+    this.broadcast({ t: 'kick', side, power, id: id | 0, st: Date.now(),
       tick: +(this.tick + phase).toFixed(3),
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
@@ -807,12 +836,13 @@ class Match {
     // v2.16: rejeicao EXPLICITA + estado imediato. Antes o cliente
     // que previu o chute so descobria pelo proximo estado e a bola
     // fantasma voava ate a correcao (sensacao de lag no chute).
-    const reject = () => { const c = this.clients[side];
+    const reject = (reason) => { const c = this.clients[side];
       // v2.27: kick_reject continua IMEDIATO; so o snapshot
       // corretivo extra coalesce a ~10/s por partida (o tick ja
       // manda estado a 60Hz; rajada de claims recusados nao vira
       // rajada de estados p/ os dois).
       if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
+        id: msg.id | 0, power: msg.power, reason: reason || 'invalid',
         ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
                 vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
       const nowR = Date.now();
@@ -823,15 +853,25 @@ class Match {
     if (this.goalSeq) { // v2.24: sem chute na comemoracao (resolve o id)
       if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
       else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
-      return reject(); }
+      return reject('goal'); }
     const isPass = msg.power === 350;
-    if (!isPass && msg.power !== 640) return reject();
+    if (!isPass && msg.power !== 640) return reject('power');
     const id = msg.id | 0;
     // v1.75: id monotonico e ainda nao resolvido (antes bastava
     // alternar ids p/ chutar a cada 45ms sem apertar)
     const resolved = isPass ? p.passResolved : p.kickResolved;
-    if (id <= resolved || id > resolved + 5) return reject();
-    if (isPass ? p.passCd > 0 : p.kickCd > 0) return reject();
+    // DB: o latch (input kp) pode disparar o MESMO aperto antes
+    // do claim chegar (alcance 78 do servidor x 71 da predicao).
+    // Claim duplicado de aperto ja executado NAO e recusa: mandar
+    // kick_reject desfazia a bola prevista do chutador (vaivem).
+    if (id > 0 && id === (isPass ? p.passClaimId : p.kickClaimId)) return;
+    // id ja registrado pelos inputs (kp/pp) vale mesmo com salto
+    // >5 (apertos fora de alcance/congestionamento); sem registro,
+    // a janela +5 continua barrando id inventado.
+    const registered = isPass ? p.passPresses : p.kickPresses;
+    if (id <= resolved || (id > resolved + 5 && id > registered))
+      return reject('id');
+    if (isPass ? p.passCd > 0 : p.kickCd > 0) return reject('cooldown');
     // v1.98: claim do outro lado dentro da janela de disputa e
     // recusado E resolvido — sem resolver, o latch do input com
     // o mesmo kp dispararia depois (duplo chute atrasado).
@@ -840,24 +880,24 @@ class Match {
         p.passPresses = Math.max(p.passPresses, id); }
       else { p.kickLatch = 0; p.kickResolved = id;
         p.kickPresses = Math.max(p.kickPresses, id); }
-      return reject();
+      return reject('dispute');
     }
     const bx = Number(msg.bx), by = Number(msg.by);
     const bvx = Number(msg.bvx), bvy = Number(msg.bvy);
     const px = Number(msg.px), py = Number(msg.py);
-    if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return reject();
+    if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return reject('nan');
     // v1.75: forca/direcao coerentes com a formula do offline.
     // Antes passe de 350 podia lancar a bola a 830 em qualquer
     // direcao, teleportar ~170px e ate colocar dentro da rede.
     const effIn = Number(msg.eff);
     const fakeEff = Math.round(msg.power * 0.38);
-    if (effIn !== msg.power && effIn !== fakeEff) return reject();
+    if (effIn !== msg.power && effIn !== fakeEff) return reject('eff');
     const spd = Math.hypot(bvx, bvy);
     const spdCap = isPass ? 440 : (effIn === fakeEff ? 370 : BALL_MAX);
-    if (spd > spdCap || spd < effIn * 0.45) return reject();
-    if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return reject(); // alcance offline + folga
-    if (Math.hypot(bx - b.x, by - b.y) > 130) return reject();  // foto perto da bola oficial
-    if (Math.hypot(px - p.x, py - p.y) > 130) return reject();  // e do jogador oficial
+    if (spd > spdCap || spd < effIn * 0.45) return reject('speed');
+    if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return reject('reach'); // alcance offline + folga
+    if (Math.hypot(bx - b.x, by - b.y) > 130) return reject('ball_far');  // foto perto da bola oficial
+    if (Math.hypot(px - p.x, py - p.y) > 130) return reject('player_far');  // e do jogador oficial
     { // direcao esperada pela formula (contato + mira)
       let ax = clamp(Number(msg.ax) || 0, -1, 1), ay = clamp(Number(msg.ay) || 0, -1, 1);
       const am = Math.hypot(ax, ay);
@@ -868,7 +908,7 @@ class Match {
       let mx = fake ? ux * 0.35 + ax * 0.65 : ux * 0.65 + ax * 0.35;
       let my = fake ? uy * 0.35 + ay * 0.65 : uy * 0.65 + ay * 0.35;
       const mm = Math.hypot(mx, my) || 1; mx /= mm; my /= mm;
-      if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80) return reject();
+      if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80) return reject('direction');
     }
     // v1.74 NITIDEZ: adota POSICAO + velocidade da foto, avancadas
     // pelo transito de ida estimado (tr, clamp 0-70ms) com o
@@ -892,7 +932,7 @@ class Match {
     }
     nx = clamp(nx, -GOAL_DEPTH + BALL_R, W + GOAL_DEPTH - BALL_R);
     ny = clamp(ny, BALL_R, H - BALL_R);
-    if (Math.hypot(nx - b.x, ny - b.y) > 190) return reject(); // avancada ainda plausivel
+    if (Math.hypot(nx - b.x, ny - b.y) > 190) return reject('advanced_far'); // avancada ainda plausivel
     b.x = nx; b.y = ny; b.vx = nvx; b.vy = nvy;
     // reacao no corpo igual ao offline (o cliente ja reagiu na
     // tela dele; o estado oficial acompanha)
@@ -906,8 +946,8 @@ class Match {
       p.kickClaimId = id; p.kickResolved = id;
       p.kickPresses = Math.max(p.kickPresses, id); }
     this.noteKick(side, Date.now()); // v1.98 disputa simultanea
-    if (side === this.koSide) this.koActive = false; // v2.02
-    this.broadcastKick(side, Math.round(eff));
+    // v2.30: idem claim — barreira so cai no timeout de 3s
+    this.broadcastKick(side, Math.round(eff), id);
     this.broadcastState(); // v2.16: jogadores+ack junto do evento
   }
   broadcastState() {
@@ -923,7 +963,7 @@ class Match {
     const b = this.ball;
     const koNow = Date.now(); // v2.02: estado da saida de bola
     const koOn = this.koActive && koNow < this.koUntil;
-    if (this.koActive && !koOn) this.koActive = false;
+    if (this.koActive && !koOn) this.releaseKickoff('timeout');
     this.broadcast({ t: 'state', tick: this.tick, st: Math.round(Date.now() - this._acc), // v1.74: instante do estado (fronteira do tick)
       timeLeft: +this.timeLeft.toFixed(2), goldenGoal: this.goldenGoal,
       ko: { side: this.koSide, active: koOn,
@@ -1078,7 +1118,7 @@ class Match {
     let dx = b.x - p.x, dy = b.y - p.y;
     const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
     if (d >= min) return;
-    if (side === this.koSide) this.koActive = false; // v2.02: 1o toque libera
+    // v2.30: toque de quem sai nao derruba a barreira (3s completos)
     if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
     else { dx /= d; dy /= d; }
     this.separateBallShared(p);
@@ -2615,6 +2655,7 @@ function attachAccount(client, player) {
     removeFromQueue(client, false);
   client.accountId = player.id;
   client.name = player.name;
+  client.helloed = true; // v2.29: identidade definida p/ chat
 }
 function sendAuthOk(client, player, extra) {
   // Piso de carteira a cada entrada (token, recuperacao,
@@ -2641,6 +2682,7 @@ function sendAuthOk(client, player, extra) {
         opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
         roomId: room.id, resumed: true, ranked: true,
         matchId: room.ranked.matchId, koSide: room.match.koSide,
+        koLeftMs: room.match.koLeftMs(),
         opponentRankName: room.ranked.ranksAtStart[1 - i],
         opponentPoints: room.ranked.pointsAtStart[1 - i],
         opponentId: room.ranked.ids[1 - i],
@@ -2650,6 +2692,10 @@ function sendAuthOk(client, player, extra) {
         kickPresses: mp.kickPresses, passPresses: mp.passPresses });
       room.match.broadcastState();
       sendRoom(room); broadcastRooms();
+      // v2.29: reconexao ranqueada recebe o historico do chat
+      // da partida; o adversario ve o evento de reconexao.
+      chatMatchSystem(room, 'reconnect', client, client);
+      sendChatMatchHistory(client, room);
     }
   }
 }
@@ -3344,8 +3390,10 @@ function createRoom(client, visibility) {
   };
   rooms.set(room.id, room);
   client.room = room; client.side = 0;
+  chatMatchSystem(room, 'join', client, client); // v2.29
   console.log('sala criada:', room.visibility, room.code, 'por', client.name, '| salas:', rooms.size);
   sendRoom(room); broadcastRooms();
+  sendChatMatchHistory(client, room); // v2.29
 }
 function joinRoom(client, room, viaCode) {
   if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
@@ -3371,6 +3419,7 @@ function joinRoom(client, room, viaCode) {
         wsSend(client.socket, { t: 'matched', side: i,
           opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
           roomId: room.id, resumed: true, koSide: room.match.koSide,
+          koLeftMs: room.match.koLeftMs(),
           ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
             opponentRankName: room.ranked.ranksAtStart[1 - i],
             opponentPoints: room.ranked.pointsAtStart[1 - i],
@@ -3389,6 +3438,8 @@ function joinRoom(client, room, viaCode) {
       touch(room);
       console.log(client.name, 'reconectou na sala', room.code);
       sendRoom(room); broadcastRooms();
+      chatMatchSystem(room, 'reconnect', client, client); // v2.29
+      sendChatMatchHistory(client, room);
       return;
     }
   }
@@ -3407,6 +3458,8 @@ function joinRoom(client, room, viaCode) {
   console.log(client.name, 'entrou na sala', room.code, '| jogadores:',
               room.players.filter(Boolean).length + '/2');
   sendRoom(room); broadcastRooms();
+  chatMatchSystem(room, 'join', client, client); // v2.29
+  sendChatMatchHistory(client, room);
 }
 function startRoomMatch(room) {
   const [a, b] = room.players;
@@ -3418,6 +3471,8 @@ function startRoomMatch(room) {
     if (room.match === m) room.match = null;
     for (const p of room.players) if (p && p.match === m) p.match = null;
     touch(room); sendRoom(room); broadcastRooms();
+    chatMatchSystem(room, 'match_end', null, null, // v2.29
+      'Fim de partida: ' + score[0] + ' x ' + score[1] + '.');
     // v2.02: fim validado processa o resultado ranqueado (1x so)
     if (room.ranked) finalizeRankedMatch(room, score, reason, goalEvents, null);
   };
@@ -3428,12 +3483,14 @@ function startRoomMatch(room) {
         opponentPoints: room.ranked.pointsAtStart[1 - side],
         opponentId: room.ranked.ids[1 - side] } : {};
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
-    koSide: m.koSide, ...rankedExtra(0) });
+    koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
-    koSide: m.koSide, ...rankedExtra(1) });
+    koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
   sendRoom(room); broadcastRooms();
+  chatMatchSystem(room, 'match_start', null, null, // v2.29
+    'Partida começou! Boa sorte aos dois!');
 }
 function destroyRoom(room, message) {
   if (room.closed) return;
@@ -3481,6 +3538,9 @@ function leaveRoom(client, reason) {
   touch(room);
   const remaining = room.players.filter(Boolean);
   if (!remaining.length) { destroyRoom(room); return; }
+  // v2.29: quem fica ve a saida no chat da sala (lado original,
+  // antes da promocao de anfitriao abaixo trocar os lados).
+  chatMatchSystem(room, 'leave', client, client);
   // anfitriao saiu: o convidado assume a sala (lado 0)
   if (!room.players[0] && room.players[1]) {
     room.players[0] = room.players[1]; room.players[1] = null;
@@ -3509,6 +3569,208 @@ setInterval(() => {
       destroyRoom(room, 'A sala expirou por inatividade.');
   }
 }, SWEEP_MS).unref();
+
+// ---------- v2.29: chat global (lobby) + chat da partida ----------
+// Auditoria: NAO havia handler de chat neste servidor (so a
+// moderacao de nomes v2.04, com maskProfanity pronta "p/ uso
+// futuro se houver repasse de chat"). Este bloco e esse repasse,
+// sem sistema paralelo: reusa maskProfanity, salas (room.players),
+// clients, reconexao/graca e o rate-limit geral da conexao.
+// Isolamento (invariante central):
+//  - global: envia e recebe SOMENTE quem esta no lobby
+//    (!client.room); quem entra numa sala para de receber na hora.
+//  - partida: envia e recebe SOMENTE os participantes daquela
+//    sala (room.players, aguardando/jogando/revanche); nunca
+//    vaza p/ outra sala nem p/ o lobby. Historico vive na sala
+//    (room.chat) e morre com ela; reconexao recebe o historico.
+// Protocolo aditivo (cliente antigo ignora t desconhecido):
+//  cliente -> {t:'chat_global', text}      (so lobby)
+//  cliente -> {t:'chat_global_sync'}       (historico+presenca)
+//  cliente -> {t:'chat_match', text}       (so participante)
+//  cliente -> {t:'chat_match_sync'}        (historico da sala)
+//  servidor -> {t:'chat_global', id, ts, name, text, fromId, online}
+//  servidor -> {t:'chat_global_history', messages, online, total, maxLen}
+//  servidor -> {t:'chat_global_presence', online, total}
+//  servidor -> {t:'chat_match', id, ts, roomId, name, side, text,
+//               system?, event?}  event: join|leave|disconnect|
+//               reconnect|match_start|match_end
+//  servidor -> {t:'chat_match_history', roomId, messages, maxLen}
+//  servidor -> {t:'chat_error', channel, code, message, retryAfterMs?}
+// Nickname e sempre o do servidor (client.name do hello/rank_auth);
+// msg.name em chat_* e ignorado (anti-spoof). Historico global e
+// da sessao do processo (50 msgs, zera no restart, sem persistir).
+const CHAT_MAX_LEN = 200;
+const CHAT_HISTORY_MAX = 50;
+const CHAT_BURST = 5; // rajada legitima (quickchat "boa!"/"gg")
+const CHAT_REFILL_MS = Number(process.env.CHAT_REFILL_MS || 1200); // +1 token/1,2s
+const CHAT_DUP_WINDOW_MS = 20000, CHAT_DUP_MAX = 3; // 4a igual em 20s = flood
+const lobbyChat = []; // historico global da sessao
+let lobbyChatSeq = 0;
+function chatError(client, channel, code, message, retryAfterMs) {
+  const out = { t: 'chat_error', channel, code, message };
+  if (retryAfterMs) out.retryAfterMs = retryAfterMs;
+  wsSend(client.socket, out);
+}
+// Validacao comum: string, sem controle/quebra, espacos colapsados,
+// 1..200 chars, palavroes mascarados (filtro v2.04 existente).
+// Retorna texto limpo ou null (erro ja enviado ao cliente).
+function sanitizeChatText(client, channel, raw) {
+  if (typeof raw !== 'string') {
+    chatError(client, channel, 'invalid', 'Mensagem inválida.');
+    return null;
+  }
+  const text = raw.replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  if (!text) {
+    chatError(client, channel, 'empty', 'Mensagem vazia.');
+    return null;
+  }
+  if (text.length > CHAT_MAX_LEN) {
+    chatError(client, channel, 'too_long',
+      'Mensagem muito longa (máximo ' + CHAT_MAX_LEN + ' caracteres).');
+    return null;
+  }
+  return maskProfanity(text);
+}
+// Anti-spam por CONEXAO, balde unico p/ os dois canais (alternar
+// global/partida nao dobra o limite): rajada de 5, +1 a cada 1,2s,
+// e a 4a mensagem identica em 20s e recusada como flood.
+function chatRateOk(client, channel, text) {
+  const now = Date.now();
+  client.chatRecent = (client.chatRecent || [])
+    .filter(e => now - e.at < CHAT_DUP_WINDOW_MS);
+  const key = text.toLowerCase();
+  if (client.chatRecent.filter(e => e.key === key).length >= CHAT_DUP_MAX) {
+    chatError(client, channel, 'duplicate',
+      'Você já mandou essa mensagem várias vezes. Espera um pouco.');
+    return false;
+  }
+  client.chatTokens = Math.min(CHAT_BURST,
+    (client.chatTokens == null ? CHAT_BURST : client.chatTokens) +
+    (now - (client.chatTokensAt || now)) / CHAT_REFILL_MS);
+  client.chatTokensAt = now;
+  if (client.chatTokens < 1) {
+    chatError(client, channel, 'rate_limited',
+      'Calma! Você está mandando mensagens rápido demais.',
+      Math.ceil((1 - client.chatTokens) * CHAT_REFILL_MS));
+    return false;
+  }
+  client.chatTokens -= 1;
+  client.chatRecent.push({ key, at: now });
+  if (client.chatRecent.length > 20) client.chatRecent.shift();
+  return true;
+}
+function lobbyOnlineCount() {
+  let n = 0;
+  for (const c of clients) if (!c.gone && !c.room) n++;
+  return n;
+}
+function sendChatGlobalHistory(client) {
+  if (client.gone || client.room) return; // global nao entra na sala
+  wsSend(client.socket, { t: 'chat_global_history',
+    messages: lobbyChat.slice(), online: lobbyOnlineCount(),
+    total: clients.size, maxLen: CHAT_MAX_LEN });
+}
+function handleChatGlobal(client, msg) {
+  if (!client.helloed)
+    return chatError(client, 'global', 'need_hello',
+      'Entre no lobby primeiro.');
+  if (client.room) // so lobby: em sala/partida o canal e o da partida
+    return chatError(client, 'global', 'not_in_lobby',
+      'O chat global é só do lobby. Na sala, use o chat da partida.');
+  const text = sanitizeChatText(client, 'global', msg.text);
+  if (text == null || !chatRateOk(client, 'global', text)) return;
+  const entry = { id: ++lobbyChatSeq, ts: Date.now(), name: client.name,
+    text, fromId: client.accountId || null };
+  lobbyChat.push(entry);
+  if (lobbyChat.length > CHAT_HISTORY_MAX) lobbyChat.shift();
+  const frame = wsFrame(Buffer.from(JSON.stringify(
+    Object.assign({ t: 'chat_global', online: lobbyOnlineCount() }, entry))));
+  for (const c of clients) {
+    if (c.gone || c.room) continue; // NUNCA p/ quem esta em sala/partida
+    // bloqueio (v2.04) vale tambem no chat: quem bloqueou o autor
+    // (ambos autenticados) nao recebe a mensagem dele.
+    if (c !== client && c.accountId && entry.fromId) {
+      const me = rankedDb.players[c.accountId];
+      if (me && me.blocked.includes(entry.fromId)) continue;
+    }
+    wsSendFrame(c.socket, frame, false);
+  }
+}
+// Presenca do lobby: assinatura (online/total) conferida a cada
+// 2s; mudou -> avisa so o lobby. Sem hooks espalhados pelas
+// transicoes de sala/fila/desconexao e sem custo por mensagem.
+const CHAT_PRESENCE_MS = Number(process.env.CHAT_PRESENCE_MS || 2000);
+let lastPresenceSig = '';
+function chatPresenceTick() {
+  const online = lobbyOnlineCount(), total = clients.size;
+  const sig = online + '|' + total;
+  if (sig === lastPresenceSig) return;
+  lastPresenceSig = sig;
+  if (!online) return;
+  const frame = wsFrame(Buffer.from(JSON.stringify(
+    { t: 'chat_global_presence', online, total })));
+  for (const c of clients)
+    if (!c.gone && !c.room) wsSendFrame(c.socket, frame, true);
+}
+setInterval(chatPresenceTick, CHAT_PRESENCE_MS).unref();
+// --- chat da sala/partida ---
+function roomChat(room) {
+  if (!room.chat) { room.chat = []; room.chatSeq = 0; }
+  return room.chat;
+}
+function sendChatMatchHistory(client, room) {
+  if (client.gone || !room || room.players.indexOf(client) < 0) return;
+  wsSend(client.socket, { t: 'chat_match_history', roomId: room.id,
+    messages: roomChat(room).slice(), maxLen: CHAT_MAX_LEN });
+}
+function broadcastChatMatch(room, entry, exclude) {
+  const frame = wsFrame(Buffer.from(JSON.stringify(
+    Object.assign({ t: 'chat_match', roomId: room.id }, entry))));
+  for (const p of room.players) // SOMENTE os participantes desta sala
+    if (p && !p.gone && p !== exclude) wsSendFrame(p.socket, frame, false);
+}
+// Evento de sistema (entrada/saida/queda/reconexao/inicio/fim):
+// entra no historico da sala e e avisado aos outros participantes
+// (exclude = quem acabou de entrar/reconectar, que recebe tudo
+// pelo historico logo em seguida, sem duplicar).
+function chatMatchSystem(room, event, who, exclude, textOverride) {
+  if (!room || room.closed) return;
+  const texts = {
+    join: who ? who.name + ' entrou na sala.' : '',
+    leave: who ? who.name + ' saiu da sala.' : '',
+    disconnect: who ? who.name + ' desconectou. Aguardando reconexão…' : '',
+    reconnect: who ? who.name + ' reconectou.' : '',
+  };
+  const hist = roomChat(room); // inicializa antes do id (sem repetir id:1)
+  const entry = { id: (room.chatSeq = (room.chatSeq || 0) + 1), ts: Date.now(),
+    name: who ? who.name : null,
+    side: who ? room.players.indexOf(who) : null,
+    text: textOverride || texts[event] || '', system: true, event };
+  if (entry.side != null && entry.side < 0 && who)
+    entry.side = who.side; // saida: lado original, ja fora de players
+  hist.push(entry);
+  if (hist.length > CHAT_HISTORY_MAX) hist.shift();
+  broadcastChatMatch(room, entry, exclude || null);
+}
+function handleChatMatch(client, msg) {
+  const room = client.room;
+  // so participante: estar na sala nao basta no papel, tem que
+  // ocupar uma vaga dela (anti nao-participante/forjado).
+  if (!room || room.closed || room.players.indexOf(client) < 0)
+    return chatError(client, 'match', 'not_in_match',
+      'O chat da partida é só para quem está na sala.');
+  const text = sanitizeChatText(client, 'match', msg.text);
+  if (text == null || !chatRateOk(client, 'match', text)) return;
+  const hist = roomChat(room); // inicializa antes do id
+  const entry = { id: (room.chatSeq = (room.chatSeq || 0) + 1), ts: Date.now(),
+    name: client.name, side: room.players.indexOf(client), text,
+    fromId: client.accountId || null };
+  hist.push(entry);
+  if (hist.length > CHAT_HISTORY_MAX) hist.shift();
+  touch(room); // conversar na sala aguardando conta como atividade
+  broadcastChatMatch(room, entry, null); // eco autoritativo p/ os dois
+}
 
 
 // ---------- Paginas publicas (branding/consentimento Google) ----------
@@ -3793,7 +4055,10 @@ server.on('upgrade', (req, socket) => {
     // v2.04: nome fora do ranqueado (sala/hello) passa pela
     // moderacao — ofensivo vira *** e fica registrado no log.
     // (Chat/quickchat nao tem handler neste servidor.)
-    if (msg.name && !msg.t.startsWith('rank_')) {
+    // v2.29: chat_* tambem nao renomeia (nickname do servidor,
+    // anti-spoof: msg.name numa mensagem de chat e ignorado).
+    if (msg.name && !msg.t.startsWith('rank_') &&
+        !msg.t.startsWith('chat_')) {
       const rawName = String(msg.name).slice(0, 24);
       const cleanName = maskProfanity(rawName);
       if (cleanName !== rawName)
@@ -3802,7 +4067,29 @@ server.on('upgrade', (req, socket) => {
     }
     switch (msg.t) {
       case 'hello':
+        client.helloed = true; // v2.29: identidade p/ chat global
         sendRooms(client); // v1.75: so p/ quem pediu (era amplificacao p/ todos)
+        sendChatGlobalHistory(client); // v2.29: historico+presenca do lobby
+        break;
+      case 'chat_global': // v2.29
+        handleChatGlobal(client, msg);
+        break;
+      case 'chat_global_sync': // v2.29
+        if (!client.helloed)
+          chatError(client, 'global', 'need_hello', 'Entre no lobby primeiro.');
+        else if (client.room)
+          chatError(client, 'global', 'not_in_lobby',
+            'O chat global é só do lobby.');
+        else sendChatGlobalHistory(client);
+        break;
+      case 'chat_match': // v2.29
+        handleChatMatch(client, msg);
+        break;
+      case 'chat_match_sync': // v2.29
+        if (!client.room || client.room.players.indexOf(client) < 0)
+          chatError(client, 'match', 'not_in_match',
+            'O chat da partida é só para quem está na sala.');
+        else sendChatMatchHistory(client, client.room);
         break;
       case 'create_room':
         removeFromQueue(client, false); // v2.02
@@ -3861,7 +4148,10 @@ server.on('upgrade', (req, socket) => {
           // travava o ack e matava o replay do proprio cliente)
           if (Number.isFinite(msg.seq)) {
             const sq = msg.seq | 0;
-            if (sq <= p.lastSeq || sq > p.lastSeq + 600) break;
+            // salto de seq (inputs descartados no congestionamento
+            // do cliente) ressincroniza: antes >+600 ignorava TODO
+            // input seguinte e o jogador congelava p/ sempre.
+            if (sq <= p.lastSeq) break;
             p.lastSeq = sq;
           }
           let ix = clamp(Number(msg.x) || 0, -1, 1), iy = clamp(Number(msg.y) || 0, -1, 1);
@@ -3880,8 +4170,12 @@ server.on('upgrade', (req, socket) => {
           // 100ms do aperto (toque rapido em alcance ainda sai,
           // toque fora do alcance nao chuta sozinho depois).
           const nowMs = Date.now();
+          // idem kp/pp: salto (apertos com input descartado) arma
+          // o ultimo aperto; antes >+5 nunca registrava e o botao
+          // morria p/ o resto da partida. Cooldown/disputa/
+          // plausibilidade continuam limitando o disparo.
           if (p.input.kp !== undefined && p.input.kp > p.kickPresses &&
-              p.input.kp <= p.kickPresses + 5 && p.input.kp > p.kickResolved) {
+              p.input.kp > p.kickResolved) {
             p.kickPresses = p.input.kp;
             p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
             p.kickPressAt = nowMs; p.kickCancelAt = 0;
@@ -3889,7 +4183,7 @@ server.on('upgrade', (req, socket) => {
                           y: clamp(Number(msg.kay) || 0, -1, 1) };
           }
           if (p.input.pp !== undefined && p.input.pp > p.passPresses &&
-              p.input.pp <= p.passPresses + 5 && p.input.pp > p.passResolved) {
+              p.input.pp > p.passResolved) {
             p.passPresses = p.input.pp;
             p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
             p.passPressAt = nowMs; p.passCancelAt = 0;
@@ -3946,6 +4240,7 @@ server.on('upgrade', (req, socket) => {
     if (saveDirty) flushSaveRankedDbAsync();
     const room = client.room;
     if (!room) return; // v2.27: sem sala, lista nao mudou: sem broadcast
+    chatMatchSystem(room, 'disconnect', client, client); // v2.29
     sendRoom(room); broadcastRooms();
     client.graceTimer = setTimeout(() => {
       client.graceTimer = null; // v2.27: varredura nao ve graca fantasma
@@ -3989,7 +4284,7 @@ if (require.main === module)
 module.exports = { rankIdxFor, rankNameFor, validateRankName,
   queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
   // v2.04 (teste unitario)
-  MIN_CLIENT_VERSION, SKIN_CATALOG, MISSION_DEFS, dayKey, prevDayKey,
+  MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, MISSION_DEFS, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
   // v2.11 loja (teste unitario)
@@ -4006,6 +4301,9 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   wsFrame, sortedPlayers, invalidateSortedPlayers, positionOf,
   scheduleSaveRankedDb, flushSaveRankedDbAsync, flushSaveRankedDbSync,
   broadcastRooms, flushRooms, heartbeatTick, healthBody,
+  // v2.29 chat (teste)
+  CHAT_MAX_LEN, CHAT_HISTORY_MAX, lobbyChat: () => lobbyChat.slice(),
+  chatPresenceTick,
   perfState: () => ({ saveDirty, saveWriting, lastBakAt,
     roomsDirty, roomsLastFlush,
     sortedCached: !!sortedCache }) };
