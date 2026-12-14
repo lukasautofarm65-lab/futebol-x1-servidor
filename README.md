@@ -94,7 +94,6 @@ ofertas e o registro de intenções. Não reutilize senha pessoal.
 | `CAKTO_CHECKOUT_URL_DIA300` | `https://pay.cakto.com.br/iax7o8t_1467932` |
 | `CAKTO_PIX_EXPIRES_IN` | `900` |
 | `CAKTO_QUERY_ORDER_ON_STATUS` | `false` no começo |
-| `CAKTO_OAUTH_SCOPES` | `payments write read products offers orders` |
 | `RECARGA_STORE_FILE` | `/data/recarga-store.json` |
 | `RECARGA_REQUIRE_CREATE_KEY` | `false` no teste controlado atual |
 | `RECARGA_TRUST_PROXY` | `true` atrás do proxy HTTPS da Guara |
@@ -111,6 +110,12 @@ esse header, então mantenha `false` neste primeiro teste controlado ou
 rebuild o cliente para enviar uma chave de portão não secreta. Isso não é
 autenticação definitiva do jogador; antes de abrir para público, ligar a
 cobrança à conta autenticada do jogo.
+
+OAuth da Cakto: `POST /public_api/token/` usa
+`application/x-www-form-urlencoded` com somente `client_id` e
+`client_secret` no corpo. Não envie `grant_type` nem `scope`; a Cakto
+retorna `400 unsupported_grant_type`. Se `CAKTO_OAUTH_SCOPES` existir de
+uma configuração antiga, ela é legada e ignorada pelo servidor.
 
 `CAKTO_QUERY_ORDER_ON_STATUS`: comece `false`, com webhook como fonte de
 confirmação. Só mude para `true` se quiser polling consultando o pedido na

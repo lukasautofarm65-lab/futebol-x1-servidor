@@ -28,9 +28,10 @@ async function withServer(cfg, fn) {
       'PORT/HOST de deploy lidos do ambiente');
     ok(Server.configFromEnv({ PORT: 'abc' }).port === 8787,
       'PORT inválida cai para padrão seguro');
-    ok(incomplete.oauthScopes.includes('offers') &&
-      incomplete.oauthScopes.includes('payments'),
-      'OAuth pede escopos de pagamentos e ofertas');
+    ok(!Object.prototype.hasOwnProperty.call(
+        Server.configFromEnv({ CAKTO_OAUTH_SCOPES: 'payments offers' }),
+        'oauthScopes'),
+      'CAKTO_OAUTH_SCOPES legado é ignorado na configuração');
 
     await withServer({ ...incomplete, logger: () => {} }, async base => {
       const res = await fetch(base + '/health');
@@ -100,6 +101,16 @@ async function withServer(cfg, fn) {
       !JSON.stringify(diag.body).includes('nao-vazar') &&
       !JSON.stringify(diag.body).includes('token-ficticio'),
       'diagnóstico sanitiza secret/token/campos extras');
+    const tokenCall = calls.find(c => c.url.endsWith('/public_api/token/'));
+    const tokenBody = new URLSearchParams(tokenCall.options.body);
+    ok(tokenCall.options.method === 'POST' &&
+      tokenCall.options.headers['content-type'] ===
+        'application/x-www-form-urlencoded' &&
+      tokenCall.options.body ===
+        'client_id=client-id-ficticio&client_secret=client-secret-ficticio' &&
+      [...tokenBody.keys()].join(',') === 'client_id,client_secret' &&
+      !tokenBody.has('grant_type') && !tokenBody.has('scope'),
+      'OAuth Cakto envia corpo exato só com client_id/client_secret');
     const offerCall = calls.find(c => c.url.includes('/public_api/offers/?'));
     ok(offerCall.url.includes('product=prod1') &&
       offerCall.url.includes('status=active') &&

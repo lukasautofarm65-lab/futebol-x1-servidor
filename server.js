@@ -29,8 +29,8 @@ function configFromEnv(env = process.env) {
     storeFile: env.RECARGA_STORE_FILE || path.join(__dirname, 'recarga-store.json'),
     intentCreateKey: env.RECARGA_INTENT_CREATE_KEY || '',
     requireCreateKey: env.RECARGA_REQUIRE_CREATE_KEY === 'true',
-    oauthScopes: env.CAKTO_OAUTH_SCOPES ||
-      'payments write read products offers orders',
+    // CAKTO_OAUTH_SCOPES é legado e intencionalmente ignorado: o token
+    // da Cakto aceita somente client_id/client_secret no corpo.
     fetchImpl: null,
     logger: null
   };
@@ -461,10 +461,8 @@ function createCaktoClient(cfg) {
     if (tokenPromise) return tokenPromise;
     tokenPromise = (async () => {
       const body = new URLSearchParams({
-        grant_type: 'client_credentials',
         client_id: cfg.clientId,
-        client_secret: cfg.clientSecret,
-        scope: cfg.oauthScopes || 'payments write read products offers orders'
+        client_secret: cfg.clientSecret
       });
       let result;
       try {
