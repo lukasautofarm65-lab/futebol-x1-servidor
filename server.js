@@ -652,9 +652,15 @@ class Match {
         const bsp = Math.hypot(b.vx, b.vy);
         if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
         if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0;
-          p.passResolved = p.passPresses; p.passClaimId = p.passPresses; }
+          p.passResolved = p.passPresses; p.passClaimId = p.passPresses;
+          // v2.37: chute armado mais antigo nao sobrescreve depois
+          if (p.kickLatch && p.kickPressAt <= p.passPressAt) {
+            p.kickLatch = 0; p.kickResolved = p.kickPresses; } }
         else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
-          p.kickResolved = p.kickPresses; p.kickClaimId = p.kickPresses; }
+          p.kickResolved = p.kickPresses; p.kickClaimId = p.kickPresses;
+          // v2.37 DB: passe armado mais antigo nao sobrescreve o chute
+          if (p.passLatch && p.passPressAt <= p.kickPressAt) {
+            p.passLatch = 0; p.passResolved = p.passPresses; } }
         firedThisTick = true; this.noteKick(i, nowMs); // v1.98 disputa
         // v2.30: chute de quem sai NAO derruba a barreira — 3s completos
         this.broadcastKick(i, Math.round(eff), isPass ? p.passPresses : p.kickPresses); // v1.73 aviso; id do aperto p/ o cliente desarmar o armado certo
@@ -953,12 +959,22 @@ class Match {
     const eff = clamp(Number(msg.eff) || msg.power, 0, 640);
     const bs = Math.hypot(bvx, bvy) || 1;
     p.vx -= (bvx / bs) * eff * 0.045; p.vy -= (bvy / bs) * eff * 0.045;
+    // v2.37 DB: claim aceito resolve o latch do outro botao se
+    // ele e de aperto mais antigo (age do claim ordena; sem age
+    // = cliente antigo, comportamento anterior).
+    const pressEst = Number.isFinite(Number(msg.age))
+      ? Date.now() - clamp(Number(msg.age), 0, 600) - clamp(Number(msg.tr) || 0, 0, 60)
+      : null;
     if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0;
       p.passClaimId = id; p.passResolved = id;
-      p.passPresses = Math.max(p.passPresses, id); }
+      p.passPresses = Math.max(p.passPresses, id);
+      if (pressEst !== null && p.kickLatch && p.kickPressAt <= pressEst + 20) {
+        p.kickLatch = 0; p.kickResolved = p.kickPresses; } }
     else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
       p.kickClaimId = id; p.kickResolved = id;
-      p.kickPresses = Math.max(p.kickPresses, id); }
+      p.kickPresses = Math.max(p.kickPresses, id);
+      if (pressEst !== null && p.passLatch && p.passPressAt <= pressEst + 20) {
+        p.passLatch = 0; p.passResolved = p.passPresses; } }
     this.noteKick(side, Date.now()); // v1.98 disputa simultanea
     // v2.30: idem claim — barreira so cai no timeout de 3s
     this.broadcastKick(side, Math.round(eff), id);
@@ -4196,6 +4212,9 @@ server.on('upgrade', (req, socket) => {
             p.kickPressAt = nowMs; p.kickCancelAt = 0;
             p.kickAim = { x: clamp(Number(msg.kax) || 0, -1, 1),
                           y: clamp(Number(msg.kay) || 0, -1, 1) };
+            // v2.37 DB: CHUTE novo supera passe armado nao segurado
+            if (p.passLatch && p.input.ph === false) {
+              p.passLatch = 0; p.passResolved = p.passPresses; }
           }
           if (p.input.pp !== undefined && p.input.pp > p.passPresses &&
               p.input.pp > p.passResolved) {
@@ -4204,11 +4223,14 @@ server.on('upgrade', (req, socket) => {
             p.passPressAt = nowMs; p.passCancelAt = 0;
             p.passAim = { x: clamp(Number(msg.pax) || 0, -1, 1),
                           y: clamp(Number(msg.pay) || 0, -1, 1) };
+            // v2.37: PASSE novo supera chute armado nao segurado
+            if (p.kickLatch && p.input.kh === false) {
+              p.kickLatch = 0; p.kickResolved = p.kickPresses; }
           }
           if (p.input.kh === false && p.kickLatch && !p.kickCancelAt)
-            p.kickCancelAt = Math.max(nowMs, p.kickPressAt + 100);
+            p.kickCancelAt = Math.max(nowMs, p.kickPressAt + 530); // v2.37 DB: janela do toque rapido = buffer 500 do cliente + transito/tick (era 100: segundo toque morria antes do contato)
           if (p.input.ph === false && p.passLatch && !p.passCancelAt)
-            p.passCancelAt = Math.max(nowMs, p.passPressAt + 100);
+            p.passCancelAt = Math.max(nowMs, p.passPressAt + 530); // v2.37 idem
         }
         break;
       case 'kick_fire': // v1.73: claim do chute previsto no cliente
