@@ -93,6 +93,13 @@
 // participantes da sala). Historico recente em memoria (50),
 // anti-spam por conexao, max 200 chars, palavroes mascarados
 // (maskProfanity v2.04), nickname sempre do servidor.
+// v2.48 FISICA ONLINE = OFFLINE (ordem do Lucas): alcance
+// PASSE/CHUTE ACTION_R=71 igual ao offline (colisao corpo-bola
+// continua 53), CHUTE armado so enquanto segurado, PASSE so no
+// toque/claim, sem buffer pos-soltar, sem swept, sem disputa
+// 70ms e sem limite de 1 disparo/tick. Servidor autoritativo
+// recalcula o impulso; pending/history sao so compensacao de
+// transporte p/ claim que ja disparou dentro de 71 na predicao.
 // v2.27 PERFORMANCE (sem mudar fisica/autoridade/ranked/sync/
 // protocolo): broadcastRooms coalescido (max 1/300ms, hello
 // direto, disconnect sem sala nao broadcast), frame WS montado
@@ -122,15 +129,15 @@ const PLAYER_MAX = 278, BALL_MAX = 830;
 // v1.65: mesmo modelo de velocidade do cliente offline
 const PLAYER_ACCEL = 11.0, PLAYER_BRAKE = 11.5, PLAYER_GRIP = 10.0,
       PLAYER_REVERSE = 14.0, AIM_SLOW = 0.85, INPUT_DEADZONE = 0.1;
-const CONTACT_R = PLAYER_R + BALL_R; // v2.47: 36+17=53, contato fisico real online
-const CONTACT_EPS = 1e-6; // somente erro numerico; nao e tolerancia de gameplay
-const KICK_LATCH_MS = 500; // armado enquanto segura (offline); soltar desarma
-const KICK_DISPUTE_MS = 70; // v1.98 auditoria: janela da disputa simultanea.
-  // 70ms cobre a diferenca de transito entre dois claims do MESMO
-  // instante (RTT tipico de dezenas de ms + 1 tick de 16,7ms) sem
-  // bloquear a interceptacao reativa: reagir, apertar e o claim
-  // chegar leva bem mais que 70ms, e a bola chutada a 640px/s ja
-  // andou ~45px — segundo toque apos a janela funciona normal.
+const COLLISION_R = PLAYER_R + BALL_R; // 53: colisao corpo-bola (NAO e elegibilidade)
+const ACTION_R = PLAYER_R + BALL_R + 18; // v2.48: 71, alcance PASSE/CHUTE igual offline
+const CLAIM_PHOTO_TOL = 0.002; // so arredondamento de transporte da foto
+const ACTION_HISTORY_MS = 250; // retencao do historico oficial de acao
+const ACTION_HISTORY_MAX = 96; // teto de amostras (anel pre-alocado)
+const CLAIM_PENDING_MS = 300; // janela server-side do claim em transito
+// (300ms: DB em RTT 200ms precisa da geometria oficial entrar em 71;
+// continua so compensacao de transporte, nunca afrouxa alem de 71)
+const WIND_ON = 460, WIND_OFF = 425; // histerese igual offline
 const BTN_COOLDOWN = 0.045;
 const KO_COUNTDOWN_MS = 3000; // v2.30: barreira de saida = contagem 3,2,1,VAI (nunca infinita) // mesmo cooldown por botao do offline
 const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
@@ -151,35 +158,6 @@ const NET_SEGS = [0, 1].map(side => {
           [mx, GY1, bx, GY1 - GOAL_BACK_INSET],
           [bx, GY0 + GOAL_BACK_INSET, bx, GY1 - GOAL_BACK_INSET]];
 });
-// v1.69: mesmos limites do cliente — antes o servidor prendia o
-// centro em -60..W+60 e a predicao local ia ate a mureta real,
-// gerando erro/correcao nas bordas (sensacao de lag)
-function clampPlayer(p) {
-  // v1.75: igual ao cliente — mureta zera a velocidade
-  // perpendicular (antes o estado oficial mantinha vx~278
-  // prensado na parede e o contato com a bola usava esse
-  // momentum fantasma, divergindo da predicao local)
-  // v1.98: MESMA ordem do clampPlayerBounds do cliente —
-  // clamp X, postes, clamp Y (antes X,Y,postes: no canto do
-  // poste o resultado final divergia da predicao local). A
-  // barreira de saida de bola do cliente e offline-only e
-  // NAO entra aqui.
-  if (p.x < CLAMP_X_MIN) { p.x = CLAMP_X_MIN; if (p.vx < 0) p.vx = 0; }
-  if (p.x > CLAMP_X_MAX) { p.x = CLAMP_X_MAX; if (p.vx > 0) p.vx = 0; }
-  for (const post of POST_POINTS) {
-    const gx = post[0], gy = post[1];
-    let dx = p.x - gx, dy = p.y - gy;
-    const d = Math.hypot(dx, dy), min = POST_MIN_D;
-    if (d < min) {
-      if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
-      p.x = gx + dx * min; p.y = gy + dy * min;
-      const vn = p.vx * dx + p.vy * dy;
-      if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
-    }
-  }
-  if (p.y < CLAMP_Y_MIN) { p.y = CLAMP_Y_MIN; if (p.vy < 0) p.vy = 0; }
-  if (p.y > CLAMP_Y_MAX) { p.y = CLAMP_Y_MAX; if (p.vy > 0) p.vy = 0; }
-}
 const restByImpact = (imp, soft, hard, full) => {
   const t = clamp(imp / full, 0, 1); return soft + (hard - soft) * t * t * (3 - 2 * t); };
 
@@ -303,21 +281,21 @@ function wsAttach(socket, onMessage, onClose, onActivity) {
 // ---------- Partida ----------
 function newPlayer(side) {
   return { x: side === 0 ? W * 0.40 : W * 0.60, y: H / 2, vx: 0, vy: 0,
-           input: { x: 0, y: 0, kick: false, pass: false }, kickCd: 0, passCd: 0, ack: 0, pendingAck: 0,
-           kickLatch: 0, passLatch: 0, prevKick: false, prevPass: false,
-           kickAim: null, passAim: null,
-           kickFired: false, passFired: false,
-           // v1.73: contador de apertos do cliente + claim aplicado
+           face: side === 0 ? 0 : Math.PI, // igual offline (reset por lado)
+           input: { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false, kp: 0, pp: 0 },
+           kickCd: 0, passCd: 0, ack: 0, pendingAck: 0,
+           kickArmed: false, prevKick: false, prevPass: false,
+           // contador de apertos do cliente + claim aplicado
            kickPresses: 0, passPresses: 0, kickClaimId: -1, passClaimId: -1,
-           kickPressAt: 0, passPressAt: 0, kickCancelAt: 0, passCancelAt: 0,
            kickResolved: 0, passResolved: 0, lastSeq: 0, lastInputAt: 0,
-           pendingKickClaim: null, pendingPassClaim: null }; // v2.47 claim aguardando contato oficial
+           pendingKickClaim: null, pendingPassClaim: null };
 }
 // v1.65: velocidade igual ao offline (accel/freio/grip/reversao/mira)
 function stepPlayerVelocity(p, inp, dt) {
   const m = Math.hypot(inp.x, inp.y);
   let tx = 0, ty = 0;
   if (m > INPUT_DEADZONE) {
+    p.face = Math.atan2(inp.y, inp.x); // igual offline: face so muda com input
     const mag = Math.min(1, m);
     const aiming = inp.kh !== undefined || inp.ph !== undefined
       ? (inp.kh || inp.ph) : (inp.kick || inp.pass); // v1.75: segurar real, nao o buffer pos-soltar
@@ -346,12 +324,11 @@ class Match {
   constructor(a, b) { // dois jogadores reais da sala (sem bot)
     this.clients = [a, b];
     this.players = [newPlayer(0), newPlayer(1)];
-    this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
+    this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0, wind: false };
     this.score = [0, 0];
     this.timeLeft = Number(process.env.MATCH_SECONDS || 180); this.goldenGoal = false; this.ended = false;
     this.onEnd = null;
     this.tick = 0; this.squeezeT = 0;
-    this.lastKickAt = 0; this.lastKickSide = -1; // v1.98: ultimo disparo (disputa)
     this._lastRejectSnap = 0; // v2.27: snapshot corretivo do kick_reject coalescido
     this.dead = false;
     // v2.30 SAIDA DE BOLA online: sorteio inicial, barreira de
@@ -367,7 +344,11 @@ class Match {
     // rede, relogio pausado, sem chute/deteccao; depois
     // RESETTING (resetPositions) e READY (saida de bola).
     this.goalSeq = null;
-    this.contactHistory = []; // v2.47 amostras oficiais de contato (200ms)
+    // v2.48 historico oficial de acao: anel pre-alocado (sem
+    // alocacao por tick), retencao ACTION_HISTORY_MS, teto MAX.
+    this.actionHistory = { buf: Array.from({ length: ACTION_HISTORY_MAX },
+      () => ({ side: -1, at: 0, dx: 0, dy: 0, d: 0 })), head: 0, count: 0 };
+    this._goalScorer = -1; this._goalBallX = 0; this._goalBallY = 0;
     this.endReason = null;
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
@@ -405,20 +386,23 @@ class Match {
     }, 8);
   }
   resetPositions(nextKoSide) {
-    const acks = this.players.map(p => p.ack || 0); // ack nao volta p/ 0
-    const keep = this.players.map(p => ({ kp: p.kickPresses, pp: p.passPresses,
-      kc: p.kickClaimId, pc: p.passClaimId, input: p.input,
+    // v2.48 reset igual offline: held/armed/input de botao zerados;
+    // contadores/ack/seq do protocolo preservados.
+    const keep = this.players.map(p => ({ ack: p.ack || 0,
+      pendingAck: p.pendingAck || 0, kp: p.kickPresses, pp: p.passPresses,
+      kc: p.kickClaimId, pc: p.passClaimId,
       kr: p.kickResolved, pr: p.passResolved, ls: p.lastSeq, li: p.lastInputAt }));
     this.players = [newPlayer(0), newPlayer(1)];
-    this.players.forEach((p, i) => { p.ack = acks[i];
+    this.players.forEach((p, i) => { p.ack = keep[i].ack;
+      p.pendingAck = keep[i].pendingAck;
       p.kickPresses = keep[i].kp; p.passPresses = keep[i].pp;
       p.kickClaimId = keep[i].kc; p.passClaimId = keep[i].pc;
       p.kickResolved = keep[i].kr; p.passResolved = keep[i].pr;
       p.lastSeq = keep[i].ls; p.lastInputAt = keep[i].li;
-      p.input = keep[i].input; });
-    this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0 };
-    this.contactHistory = [];
-    this.lastKickAt = 0; this.lastKickSide = -1; // saida de bola: nova disputa
+      p.input.kp = keep[i].kp; p.input.pp = keep[i].pp; });
+    this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0, wind: false };
+    this.actionHistory.head = 0; this.actionHistory.count = 0;
+    this._goalScorer = -1;
     // v2.30: quem sofreu o gol sai; barreira/contagem de 3s
     if (nextKoSide === 0 || nextKoSide === 1) this.koSide = nextKoSide;
     this.koActive = true;
@@ -460,17 +444,26 @@ class Match {
                      tick: this.tick, st: Date.now() });
     return true;
   }
-  // v1.98 DISPUTA SIMULTANEA: dois claims validos do mesmo
-  // instante disparavam os dois e o ultimo a chegar vencia (a
-  // bola trocava de direcao sem ninguem ter reagido). Agora o
-  // primeiro disparo registra lado/hora e o OUTRO lado dentro
-  // de KICK_DISPUTE_MS e recusado; mesmo lado segue no cooldown
-  // normal dele (45ms) e toque apos a janela e interceptacao.
-  disputeBlocked(side, nowMs) {
-    return this.lastKickSide >= 0 && this.lastKickSide !== side &&
-      nowMs - this.lastKickAt < KICK_DISPUTE_MS;
+  // v2.48 clampPlayerBounds espelho do cliente/offline: clamp X,
+  // postes, barreira de saida, clamp Y (mesma ordem).
+  clampPlayerBounds(p, side) {
+    if (p.x < CLAMP_X_MIN) { p.x = CLAMP_X_MIN; if (p.vx < 0) p.vx = 0; }
+    if (p.x > CLAMP_X_MAX) { p.x = CLAMP_X_MAX; if (p.vx > 0) p.vx = 0; }
+    for (const post of POST_POINTS) {
+      const gx = post[0], gy = post[1];
+      let dx = p.x - gx, dy = p.y - gy;
+      const d = Math.hypot(dx, dy), min = POST_MIN_D;
+      if (d < min) {
+        if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
+        p.x = gx + dx * min; p.y = gy + dy * min;
+        const vn = p.vx * dx + p.vy * dy;
+        if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
+      }
+    }
+    this.clampKickoff(p, side);
+    if (p.y < CLAMP_Y_MIN) { p.y = CLAMP_Y_MIN; if (p.vy < 0) p.vy = 0; }
+    if (p.y > CLAMP_Y_MAX) { p.y = CLAMP_Y_MAX; if (p.vy > 0) p.vy = 0; }
   }
-  noteKick(side, nowMs) { this.lastKickSide = side; this.lastKickAt = nowMs; }
   endMatch(reason) {
     if (this.ended) return;
     this.ended = true;
@@ -482,39 +475,63 @@ class Match {
     this.destroy();
     if (cb) cb();
   }
-  // v2.47 CONTATO REAL ONLINE: geometria autoritativa do servidor.
-  // Sem segmento, vale a distancia atual entre centros. Com o
-  // segmento relativo do sub-passo, um toque tangente entre duas
-  // amostras tambem conta, sem expandir o raio: o minimo da
-  // trajetoria precisa ser <= PLAYER_R+BALL_R+1e-6.
-  contactGeometry(p, prevP, prevB) {
+  // v2.48 geometria oficial de acao: distancia atual entre
+  // centros <= ACTION_R (71), sem swept e sem tolerancia de
+  // gameplay. Foto do cliente nunca vira verdade.
+  actionGeometry(p) {
     const b = this.ball;
     const dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy);
-    if (d <= CONTACT_R + CONTACT_EPS) return { dx, dy, d };
-    if (!prevP || !prevB) return null;
-    const rx0 = prevB.x - prevP.x, ry0 = prevB.y - prevP.y;
-    const sx = dx - rx0, sy = dy - ry0, len2 = sx * sx + sy * sy;
-    if (len2 < 1e-12) return null;
-    const t = clamp(-(rx0 * sx + ry0 * sy) / len2, 0, 1);
-    const cx = rx0 + sx * t, cy = ry0 + sy * t;
-    const cd = Math.hypot(cx, cy);
-    return cd <= CONTACT_R + CONTACT_EPS ? { dx: cx, dy: cy, d: cd } : null;
+    return d <= ACTION_R ? { dx, dy, d } : null;
   }
-  // Impulso unico do online (latch e claim): servidor recalcula
-  // direcao/forca a partir das posicoes/velocidades oficiais.
-  // A foto do cliente nunca e adotada como verdade.
-  applyContactKick(side, isPass, aimInp, geom, pressId, nowMs) {
+  recordActionHistory(side, geom, nowMs) {
+    if (!geom) return;
+    const h = this.actionHistory;
+    const slot = h.buf[h.head];
+    slot.side = side; slot.at = nowMs;
+    slot.dx = geom.dx; slot.dy = geom.dy; slot.d = geom.d;
+    h.head = (h.head + 1) % ACTION_HISTORY_MAX;
+    if (h.count < ACTION_HISTORY_MAX) h.count++;
+  }
+  findActionHistory(side, nowMs) {
+    const h = this.actionHistory;
+    for (let i = 1; i <= h.count; i++) {
+      const slot = h.buf[(h.head - i + ACTION_HISTORY_MAX) % ACTION_HISTORY_MAX];
+      if (nowMs - slot.at > ACTION_HISTORY_MS) break;
+      if (slot.side === side && slot.d <= ACTION_R)
+        return { dx: slot.dx, dy: slot.dy, d: slot.d };
+    }
+    return null;
+  }
+  sendKickReject(side, id, power, reason) {
+    const c = this.clients[side], b = this.ball;
+    if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
+      tick: this.tick, id: id | 0, power, reason: reason || 'invalid',
+      ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
+              vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
+    const nowR = Date.now();
+    if (nowR - this._lastRejectSnap >= 100) {
+      this._lastRejectSnap = nowR;
+      this.broadcastState();
+    }
+  }
+  // Impulso unico do online (armado e claim): servidor recalcula
+  // direcao/forca a partir das posicoes/velocidades oficiais,
+  // formula identica ao tryKick offline (fake > 71*0,82 = 58,22).
+  applyActionKick(side, isPass, aimInp, geom, pressId, nowMs, effCap) {
     const p = this.players[side], b = this.ball;
-    if (!geom || geom.d > CONTACT_R + CONTACT_EPS) return false;
+    if (!geom || geom.d > ACTION_R) return false;
     const power = isPass ? 350 : 640;
-    const ux = geom.d > 0.001 ? geom.dx / geom.d : (side === 0 ? 1 : -1);
-    const uy = geom.d > 0.001 ? geom.dy / geom.d : 0;
+    const ux = geom.d > 0.001 ? geom.dx / geom.d : Math.cos(p.face);
+    const uy = geom.d > 0.001 ? geom.dy / geom.d : Math.sin(p.face);
     const aim = aimInp || p.input;
     const im = Math.hypot(aim.x, aim.y);
-    // FAKE online no contato: mesma proporcao 0,82, agora sobre
-    // o raio de contato (53), nao sobre o antigo alcance com gap.
-    const fake = !isPass && im > 0.25 && geom.d > CONTACT_R * 0.82 &&
-      (ux * aim.x + uy * aim.y) / im < -0.35;
+    // fake oficial (>58,22) OU fake ja disparado na predicao
+    // (effCap 243 validado na foto): servidor nunca entrega eff
+    // maior que o oficial nem maior que o do aperto; honrar o
+    // fake mais fraco preserva a intencao sem vantagem.
+    const fake = !isPass && im > 0.25 &&
+      (ux * aim.x + uy * aim.y) / im < -0.35 &&
+      (geom.d > ACTION_R * 0.82 || (effCap && effCap < power * 0.5));
     let mx = fake ? ux * 0.35 + aim.x * 0.65 : ux * 0.65 + aim.x * 0.35;
     let my = fake ? uy * 0.35 + aim.y * 0.65 : uy * 0.65 + aim.y * 0.35;
     const mm = Math.hypot(mx, my);
@@ -527,37 +544,28 @@ class Match {
     p.vx -= mx * eff * 0.045; p.vy -= my * eff * 0.045;
     const bsp = Math.hypot(b.vx, b.vy);
     if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
-    if (isPass) { p.passCd = BTN_COOLDOWN; p.passFired = true; p.passLatch = 0;
+    if (Math.hypot(b.vx, b.vy) > WIND_ON) b.wind = true;
+    if (isPass) { p.passCd = BTN_COOLDOWN;
       p.passResolved = pressId; p.passClaimId = pressId;
       p.passPresses = Math.max(p.passPresses, pressId);
-      if (p.kickLatch && p.kickPressAt <= p.passPressAt) {
-        p.kickLatch = 0; p.kickResolved = p.kickPresses; } }
-    else { p.kickCd = BTN_COOLDOWN; p.kickFired = true; p.kickLatch = 0;
+      if (p.pendingPassClaim && p.pendingPassClaim.id === pressId)
+        p.pendingPassClaim = null; }
+    else { p.kickCd = BTN_COOLDOWN; p.kickArmed = false;
       p.kickResolved = pressId; p.kickClaimId = pressId;
       p.kickPresses = Math.max(p.kickPresses, pressId);
-      if (p.passLatch && p.passPressAt <= p.kickPressAt) {
-        p.passLatch = 0; p.passResolved = p.passPresses; } }
-    if (p.pendingPassClaim && p.pendingPassClaim.id === pressId)
-      p.pendingPassClaim = null;
-    if (p.pendingKickClaim && p.pendingKickClaim.id === pressId)
-      p.pendingKickClaim = null;
-    this.noteKick(side, nowMs);
+      if (p.pendingKickClaim && p.pendingKickClaim.id === pressId)
+        p.pendingKickClaim = null; }
     this.broadcastKick(side, Math.round(eff), pressId);
     return eff;
   }
-  recordContact(side, geom, nowMs) {
-    if (!geom) return;
-    if (!this.contactHistory) this.contactHistory = [];
-    this.contactHistory.push({ side, at: nowMs, geom });
-    while (this.contactHistory.length &&
-           nowMs - this.contactHistory[0].at > 300)
-      this.contactHistory.shift();
-  }
-  // Claim previsto sem contato oficial ainda (latencia) fica
-  // pendente por 530ms e so aplica se o contato real acontecer
-  // no servidor. Isso preserva DB sem reabrir chute com gap.
-  tryPendingContactClaim(side, nowMs, state, geom) {
+  // Pending = compensacao de transporte: claim de aperto que JA
+  // disparou dentro de 71 na predicao, aguardando a geometria
+  // oficial confirmar (atual ou historico recente, sempre <=71)
+  // dentro de CLAIM_PENDING_MS do relogio do servidor. Nunca
+  // afrouxa alem de 71; expirado sem confirmar, kick_reject.
+  tryPendingClaims(side, nowMs) {
     const p = this.players[side];
+    let fired = 0;
     for (const isPass of [true, false]) {
       const key = isPass ? 'pendingPassClaim' : 'pendingKickClaim';
       const pending = p[key];
@@ -566,85 +574,135 @@ class Match {
         p[key] = null; continue; }
       if (nowMs > pending.expiresAt) {
         p[key] = null;
-        const c = this.clients[side], b = this.ball;
-        if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject',
-          st: Date.now(), tick: this.tick, id: pending.id,
-          power: isPass ? 350 : 640, reason: 'no_contact',
-          ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
-                  vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
+        this.sendKickReject(side, pending.id, isPass ? 350 : 640, 'no_contact');
         continue;
       }
-      if (!geom) return false;
-      if (state.fired || this.disputeBlocked(side, nowMs)) {
-        p[key] = null;
-        if (isPass) p.passResolved = Math.max(p.passResolved, pending.id);
-        else p.kickResolved = Math.max(p.kickResolved, pending.id);
-        return false;
-      }
-      if ((isPass ? p.passCd : p.kickCd) > 0) return false;
+      const geom = this.actionGeometry(p) ||
+        this.findActionHistory(side, nowMs);
+      if (!geom) continue;
+      if ((isPass ? p.passCd : p.kickCd) > 0) continue;
       p[key] = null;
-      if (pending.pressEst !== null) {
-        if (isPass) p.passPressAt = pending.pressEst;
-        else p.kickPressAt = pending.pressEst;
-      }
-      const eff = this.applyContactKick(side, isPass, pending.aim,
-        geom, pending.id, nowMs);
-      if (eff) { state.fired = true; return true; }
-      return false;
+      if (this.applyActionKick(side, isPass, pending.aim, geom,
+          pending.id, nowMs, pending.eff)) fired++;
     }
-    return false;
+    return fired;
   }
-  // Latch antecipado = intencao pendente. So dispara no contato
-  // real dentro da janela; sem contato, expira sem efeito.
-  tryLatchedContactKick(side, nowMs, state, geom) {
+  // CHUTE armado igual offline: so enquanto kh segurado, 1
+  // tentativa por tick no ponto offline (apos cooldowns, antes
+  // das velocidades/drag/sub-passos). Soltar desarma na hora.
+  tryArmedKick(side, nowMs) {
     const p = this.players[side], inp = p.input;
     const heldKick = inp.kh !== undefined ? !!inp.kh : !!inp.kick;
-    const heldPass = inp.ph !== undefined ? !!inp.ph : !!inp.pass;
-    const wantKick = !p.kickFired && p.kickPresses > p.kickResolved && (heldKick ||
-      (nowMs < p.kickLatch && !(p.kickCancelAt && nowMs >= p.kickCancelAt)));
-    const wantPass = !p.passFired && p.passPresses > p.passResolved && (heldPass ||
-      (nowMs < p.passLatch && !(p.passCancelAt && nowMs >= p.passCancelAt)));
-    if ((!wantKick && !wantPass) || !geom) return false;
-    if (state.fired || this.disputeBlocked(side, nowMs)) {
-      if (wantKick && p.kickCd <= 0) {
-        p.kickLatch = 0; p.kickResolved = p.kickPresses; }
-      if (wantPass && p.passCd <= 0) {
-        p.passLatch = 0; p.passResolved = p.passPresses; }
-      return false;
+    if (!heldKick) { p.kickArmed = false; return false; }
+    if (!p.kickArmed || p.kickPresses <= p.kickResolved ||
+        p.kickCd > 0) return false;
+    const geom = this.actionGeometry(p);
+    if (!geom) return false;
+    return !!this.applyActionKick(side, false, inp, geom,
+      p.kickPresses, nowMs);
+  }
+  // v2.48 passo fisico espelho do physicsTick offline:
+  // cooldowns -> armado/pending -> velocidades (ou decay 0,82 na
+  // comemoracao) -> drag da bola -> 4 sub-passos intercalando
+  // jogadores/bola/paredes/corpo a corpo/contato/clamp/4x
+  // separacoes. Gol nao interrompe os sub-passos: registra,
+  // zera a velocidade da bola no instante da deteccao (igual
+  // goal() offline) e pina no fim do tick.
+  physicsTick(dt, celebrating, nowMs) {
+    for (const p of this.players) {
+      if (p.kickCd > 0) p.kickCd -= dt;
+      if (p.passCd > 0) p.passCd -= dt;
     }
-    if (!(wantKick && p.kickCd <= 0) && !(wantPass && p.passCd <= 0))
-      return false;
-    const isPass = !(wantKick && p.kickCd <= 0); // CHUTE prioridade
-    const aim = (isPass ? p.passAim : p.kickAim) || inp;
-    const pressId = isPass ? p.passPresses : p.kickPresses;
-    const eff = this.applyContactKick(side, isPass, aim, geom, pressId, nowMs);
-    if (eff) state.fired = true;
-    return !!eff;
+    if (!celebrating) {
+      for (let side = 0; side < 2; side++)
+        this.recordActionHistory(side,
+          this.actionGeometry(this.players[side]), nowMs);
+      // ordem deterministica: lado 0 depois lado 1; por lado,
+      // pending (transporte) depois CHUTE armado. Sem limite de
+      // 1 disparo/tick e sem janela de disputa: idempotencia por
+      // id/cooldown continua valendo.
+      for (let side = 0; side < 2; side++) {
+        this.tryPendingClaims(side, nowMs);
+        this.tryArmedKick(side, nowMs);
+      }
+    }
+    if (!celebrating) {
+      for (const p of this.players) stepPlayerVelocity(p, p.input, dt);
+    } else {
+      for (const p of this.players) {
+        p.vx *= 0.82; p.vy *= 0.82;
+        if (Math.hypot(p.vx, p.vy) < 4) { p.vx = 0; p.vy = 0; }
+      }
+    }
+    const b = this.ball;
+    const inBox = (b.x < 0 || b.x > W) && b.y > GY0 && b.y < GY1 &&
+      b.x > -GOAL_DEPTH && b.x < W + GOAL_DEPTH;
+    if (inBox) { b.vx *= 0.90; b.vy *= 0.90; }
+    else {
+      const sp = Math.hypot(b.vx, b.vy);
+      if (sp > 0) {
+        const dec = (BALL_ROLL + BALL_DRAG_LIN * sp + BALL_DRAG_QUAD * sp * sp) * dt;
+        const ns = Math.max(0, sp - dec);
+        b.vx *= ns / sp; b.vy *= ns / sp;
+      }
+    }
+    if (Math.hypot(b.vx, b.vy) < 7) { b.vx = 0; b.vy = 0; }
+    const bsp = Math.hypot(b.vx, b.vy);
+    if (bsp > BALL_MAX) { b.vx *= BALL_MAX / bsp; b.vy *= BALL_MAX / bsp; }
+    const wsp = Math.hypot(b.vx, b.vy);
+    if (wsp > WIND_ON) b.wind = true;
+    else if (wsp < WIND_OFF) b.wind = false;
+    const h = dt / 4;
+    for (let sub = 0; sub < 4; sub++) {
+      for (let pi = 0; pi < 2; pi++) {
+        const p = this.players[pi];
+        p.x += p.vx * h; p.y += p.vy * h;
+        this.clampPlayerBounds(p, pi);
+      }
+      const prevX = b.x;
+      b.x += b.vx * h; b.y += b.vy * h;
+      this.ballWalls(prevX, GY0, GY1);
+      this.collidePair();
+      for (let pi = 0; pi < 2; pi++) this.collideBall(this.players[pi], pi);
+      this.clampBallInside(GY0, GY1);
+      for (let k = 0; k < 4; k++) {
+        this.separatePair();
+        for (let pi = 0; pi < 2; pi++)
+          this.separateBallShared(this.players[pi], pi);
+        this.clampBallInside(GY0, GY1);
+      }
+    }
+    if (celebrating && this.goalSeq) {
+      b.x = this.goalSeq.ballX; b.y = this.goalSeq.ballY;
+      b.vx = 0; b.vy = 0;
+    } else if (this._goalScorer >= 0) {
+      b.x = this._goalBallX; b.y = this._goalBallY;
+      b.vx = 0; b.vy = 0;
+    }
+    if (!celebrating) {
+      for (let side = 0; side < 2; side++)
+        this.recordActionHistory(side,
+          this.actionGeometry(this.players[side]), nowMs);
+    }
   }
   step(dt) {
     if (this.dead || this.ended) return;
     this.tick++;
-    // v2.24: durante a comemoracao (2s) a bola fica PARADA
-    // dentro da rede na posicao que entrou, o relogio da
-    // partida PAUSA (profissional, igual offline) e nenhum
-    // input/chute/deteccao roda — um temporizador so.
+    const stepNow = Date.now();
+    // v2.24/v2.48 comemoracao: mesmo passo fisico do offline com
+    // goalFx (decay 0,82, sub-passos/colisoes/separacoes, bola
+    // pinada), relogio pausado, 2s e reset/kickoff.
     if (this.goalSeq) {
       const gs = this.goalSeq;
       gs.t -= dt;
-      this.ball.x = gs.ballX; this.ball.y = gs.ballY;
-      this.ball.vx = 0; this.ball.vy = 0;
+      this.physicsTick(dt, true, stepNow);
       for (const p of this.players) {
-        p.vx *= 0.82; p.vy *= 0.82;
-        if (Math.hypot(p.vx, p.vy) < 4) { p.vx = 0; p.vy = 0; }
-        p.x += p.vx * dt; p.y += p.vy * dt; clampPlayer(p);
-        p.kickCd = Math.max(0, p.kickCd - dt);
-        p.passCd = Math.max(0, p.passCd - dt);
         if (p.pendingAck > p.ack) p.ack = p.pendingAck;
         // aperto durante a comemoracao nao herda p/ o kickoff
         p.kickResolved = p.kickPresses; p.passResolved = p.passPresses;
-        p.kickLatch = 0; p.passLatch = 0;
+        p.kickArmed = false;
+        p.pendingKickClaim = null; p.pendingPassClaim = null;
       }
-      this.separatePair();
       if (gs.t <= 0) {
         this.goalSeq = null; // RESETTING -> READY
         if (gs.golden) { this.endMatch('golden_goal'); return; }
@@ -658,18 +716,10 @@ class Match {
       }
       return;
     }
-    // v2.30: timeout GARANTIDO da barreira no step (nao depende
-    // de clamp/broadcast/reconexao): aos 3s libera geral.
-    if (this.koActive && Date.now() >= this.koUntil)
+    // v2.30: timeout GARANTIDO da barreira no step: aos 3s libera.
+    if (this.koActive && stepNow >= this.koUntil)
       this.releaseKickoff('timeout');
-    // v1.75 RELOGIO AUTORITATIVO: antes cada celular contava o
-    // tempo local (inicio defasado pelo transito, congelava em
-    // background), o gol de ouro nunca encerrava e a sala
-    // ficava presa em "playing" p/ sempre. Agora o servidor
-    // manda no relogio, no gol de ouro e no fim.
-    // v2.30: relogio da partida PAUSA durante a contagem de
-    // saida (3s), igual offline — ninguem perde tempo de jogo
-    // esperando a barreira; volta a contar no VAI/toque.
+    // Relogio autoritativo; pausa durante a contagem de saida.
     if (!this.goldenGoal && !this.koActive) {
       this.timeLeft -= dt;
       if (this.timeLeft <= 0) {
@@ -680,168 +730,36 @@ class Match {
         } else { this.endMatch('time'); return; }
       }
     }
-    const kickState = { fired: false }; // v1.98: no maximo 1 disparo por tick
-    const stepNow = Date.now();
     for (let i = 0; i < 2; i++) {
       const p = this.players[i];
-      // v1.98 INPUT SEM VALIDADE: o cliente manda heartbeat de
-      // 33ms; sem input ha >400ms (~12 heartbeats perdidos) o
-      // ultimo input nao pode seguir valendo — o jogador
-      // corria/chutava sozinho com a rede travada (socket
-      // aberto, sem queda p/ zerar). Zera input/kh/ph e desarma
-      // o latch como um soltar; NAO derruba o socket (a graca
-      // de reconexao continua valendo se cair de vez).
+      // Input sem validade (>400ms): zera e desarma como um soltar.
       if (p.lastInputAt && stepNow - p.lastInputAt > 400 &&
           (p.input.x || p.input.y || p.input.kick || p.input.pass ||
            p.input.kh || p.input.ph)) {
         p.input = { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false,
-                    kp: p.input.kp, pp: p.input.pp };
-        if (p.kickLatch && !p.kickCancelAt) p.kickCancelAt = stepNow;
-        if (p.passLatch && !p.passCancelAt) p.passCancelAt = stepNow;
-        p.kickAim = null; p.passAim = null;
+                    kp: p.kickPresses, pp: p.passPresses };
+        p.kickArmed = false;
       }
-      const inp = p.input;
-      // v1.69: ack = input APLICADO neste tick. Antes o ack era
-      // marcado na RECEPCAO: snapshot podia confirmar input que
-      // ainda nao tinha mexido o jogador, o replay do cliente
-      // excluia ele e o alvo ficava ~1 tick atras (puxao/lag).
       if (p.pendingAck > p.ack) p.ack = p.pendingAck;
-      stepPlayerVelocity(p, inp, dt);
-      // v1.75: posicao anda dentro dos sub-passos, intercalada
-      // com bola/corpos igual ao physicsTick offline (antes o
-      // jogador andava o tick inteiro e a bola depois: angulo
-      // de contato divergia da predicao em disputa)
-      p.kickCd = Math.max(0, p.kickCd - dt);
-      p.passCd = Math.max(0, p.passCd - dt);
-      // v1.73: disparo 1x por APERTO (contador kp/pp do cliente,
-      // registrado na recepcao do input). Segurar = armado ate a
-      // bola entrar no alcance; soltar desarma (offline igual).
-      // Antes o cliente segurava kick=true por 500ms apos soltar
-      // e o fired nunca resetava: 2o chute rapido era ignorado
-      // aqui mas previsto no cliente (bola fantasma/divergencia),
-      // e toque fora do alcance chutava sozinho 400ms depois.
-      const nowMs = Date.now();
-      const heldKick = inp.kh !== undefined ? !!inp.kh : !!inp.kick;
-      const heldPass = inp.ph !== undefined ? !!inp.ph : !!inp.pass;
-      // cliente antigo (sem contador): borda de subida do botao
+      const inp = p.input;
+      // cliente antigo (sem contador): borda de subida do CHUTE
+      // arma enquanto segurado; PASSE sem contador nao tem latch
+      // (so claim, igual ao cliente atual).
       if (inp.kp === undefined && inp.kick && !p.prevKick) {
-        p.kickPresses++;
-        p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
-        p.kickPressAt = nowMs; p.kickCancelAt = 0;
-        p.kickAim = { x: inp.x, y: inp.y }; }
-      if (inp.pp === undefined && inp.pass && !p.prevPass) {
-        p.passPresses++;
-        p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
-        p.passPressAt = nowMs; p.passCancelAt = 0;
-        p.passAim = { x: inp.x, y: inp.y }; }
-      // segurando e mirando: mira acompanha o analogico.
-      // v1.98: analogico voltou ao centro segurando = mira
-      // armazenada limpa, senao o latch chutava com a direcao
-      // antiga (kax/kay do aperto) que o jogador ja abandonou.
-      const stickMag = Math.hypot(inp.x, inp.y);
-      if (heldKick) p.kickAim = stickMag > 0.1 ? { x: inp.x, y: inp.y } : null;
-      if (heldPass) p.passAim = stickMag > 0.1 ? { x: inp.x, y: inp.y } : null;
-      if (!inp.kick) p.kickFired = false;
-      if (!inp.pass) p.passFired = false;
+        p.kickPresses++; p.kickArmed = true;
+      }
+      if (inp.kp === undefined && !inp.kick) p.kickArmed = false;
+      if (inp.pp === undefined && inp.pass && !p.prevPass) p.passPresses++;
       p.prevKick = !!inp.kick; p.prevPass = !!inp.pass;
-      // v2.47: want/latch sao avaliados em tryLatchedContactKick;
-      // aqui so registramos aperto/mira. Sem contato real, nenhum
-      // impulso sai, mesmo com o botao segurado ou buffer ativo.
     }
-    for (let i = 0; i < 2; i++) {
-      const p = this.players[i];
-      const geom = this.contactGeometry(p);
-      this.recordContact(i, geom, stepNow);
-      if (!this.tryPendingContactClaim(i, stepNow, kickState, geom))
-        this.tryLatchedContactKick(i, stepNow, kickState, geom);
-    }
-    // corpo a corpo roda nos sub-passos (collidePair offline)
-    // bola v1.66: mesma fisica do cliente/offline (atrito,
-    // parede/poste/rede, contato com momentum, 4 sub-passos) —
-    // a simulacao local do cliente nao diverge do servidor
-    const b = this.ball;
-    const gy0 = GY0, gy1 = GY1; // v2.27 hoisted
-    const inBox = (b.x < 0 || b.x > W) && b.y > gy0 && b.y < gy1 &&
-      b.x > -GOAL_DEPTH && b.x < W + GOAL_DEPTH;
-    if (inBox) { b.vx *= 0.90; b.vy *= 0.90; }
-    else {
-      const sp = Math.hypot(b.vx, b.vy);
-      if (sp > 0) {
-        const dec = (BALL_ROLL + BALL_DRAG_LIN * sp + BALL_DRAG_QUAD * sp * sp) * dt;
-        const ns = Math.max(0, sp - dec);
-        b.vx *= ns / sp; b.vy *= ns / sp;
-      }
-    }
-    if (Math.hypot(b.vx, b.vy) < 7) { b.vx = 0; b.vy = 0; }
-    // v2.17: SEM anti-prensa. Era fisica exclusiva do online
-    // (bola prensada escapava sozinha a 280) que o offline nao
-    // tem desde a v1.77 — divergencia pura de sensacao em
-    // disputa colada. Cliente removido junto.
-    // v1.76: SEM anti-bola-parada no online. O impulso do
-    // offline (2,5s parada -> 170 p/ o centro, portado na
-    // v1.75) fazia a bola parada andar SOZINHA: rolava ~140px,
-    // passava do centro, parava e 2,5s depois voltava — o
-    // "lag" que o Lucas filmou. No online os dois jogadores
-    // alcancam a bola em qualquer lugar (grama de escape +
-    // alcance do chute), entao bola parada fica parada; a
-    // prensa entre os dois corpos continua resolvida pelo
-    // anti-prensa acima.
-    const h = dt / 4;
-    let goalScorer = -1;
-    for (let sub = 0; sub < 4; sub++) {
-      const prevPlayers = this.players.map(p => ({ x: p.x, y: p.y }));
-      const prevBall = { x: b.x, y: b.y };
-      for (let pi = 0; pi < 2; pi++) {
-        const p = this.players[pi];
-        p.x += p.vx * h; p.y += p.vy * h; clampPlayer(p);
-        this.clampKickoff(p, pi); // v2.02 barreira de saida
-      }
-      const prevX = b.x;
-      b.x += b.vx * h; b.y += b.vy * h;
-      // v1.75: gol testado no SUB-PASSO com a boca cheia do
-      // offline (antes 1x/tick e boca estreitada pelo poste:
-      // bola cruzando a <=8px do poste era gol offline e
-      // tabela no servidor). v1.98: o teste mora dentro de
-      // ballWalls, na ordem do offline (paredes de fundo ->
-      // gol -> rede/postes); antes rede/poste podiam mover a
-      // bola p/ fora do limiar antes do teste.
-      const scorer = this.ballWalls(prevX, gy0, gy1);
-      if (scorer >= 0) { goalScorer = scorer; break; }
-      // v2.47: contato que nasce dentro do sub-passo dispara
-      // antes do empurrao/colisao comum, com swept do segmento
-      // relativo validado pelo servidor (sem expandir o raio).
-      for (let pi = 0; pi < 2; pi++) {
-        const p = this.players[pi];
-        const geom = this.contactGeometry(p, prevPlayers[pi], prevBall);
-        this.recordContact(pi, geom, stepNow);
-        if (!this.tryPendingContactClaim(pi, stepNow, kickState, geom))
-          this.tryLatchedContactKick(pi, stepNow, kickState, geom);
-      }
-      this.collidePair();
-      for (let pi = 0; pi < 2; pi++) this.collideBall(this.players[pi], pi);
-      this.clampBallInside(gy0, gy1);
-      for (let k = 0; k < 4; k++) {
-        this.separatePair();
-        for (const p of this.players) this.separateBallShared(p);
-        this.clampBallInside(gy0, gy1);
-        this.clampKickoff(this.players[0], 0); // v2.02
-        this.clampKickoff(this.players[1], 1);
-      }
-    }
-    // gol: MESMO limiar do offline — 100% da bola alem da linha
-    // entre os postes. Antes era GOAL_DEPTH/2 (24px mais fundo):
-    // a rede amortece a bola (0,90/tick) e chute/gol a menos de
-    // ~300px/s parava dentro da rede SEM marcar, para sempre —
-    // a bola nao voltava pro meio (relato do Lucas). Medido:
-    // v=90/160/260 parava em x=1057/1075/1091, placar 0x0.
-    if (goalScorer >= 0) {
-      const scorer = goalScorer;
+    this.physicsTick(dt, false, stepNow);
+    if (this._goalScorer >= 0) {
+      const scorer = this._goalScorer;
+      this._goalScorer = -1;
       this.score[scorer]++;
       this.goalEvents.push({ scorer, score: this.score.slice(),
-                             tick: this.tick, at: Date.now() }); // v2.02
+                             tick: this.tick, at: Date.now() });
       const nextKoSide = 1 - scorer; // quem sofreu o gol sai
-      // v2.19: comemoracao equipada do autor do gol vai no evento
-      // (so cosmetico; nao afeta sincronizacao nem resultado)
       let scorerCelebration = 'celeb_confetes';
       try {
         const acc = this.clients[scorer] && this.clients[scorer].accountId;
@@ -850,40 +768,21 @@ class Match {
         if (eq && COSMETIC_CATALOG[eq] && COSMETIC_CATALOG[eq].type === 'celebration')
           scorerCelebration = eq;
       } catch (_) {}
-      // v2.24: gol confirmado 1x -> CELEBRATING 2s com a bola
-      // parada na rede (posicao exata da entrada). O reset p/
-      // o centro so acontece ao fim da sequencia (step acima);
-      // gol de ouro comemora 2s e so entao encerra.
       this.ball.vx = 0; this.ball.vy = 0;
       this.goalSeq = { state: 'CELEBRATING', scorer, koSide: nextKoSide,
         celebration: scorerCelebration, golden: this.goldenGoal,
         t: 2.0, ballX: this.ball.x, ballY: this.ball.y };
+      for (const p of this.players) {
+        p.kickArmed = false;
+        p.pendingKickClaim = null; p.pendingPassClaim = null;
+      }
       this.broadcast({ t: 'goal', scorer, score: this.score, koSide: nextKoSide,
                        celebration: scorerCelebration, celebDur: 2.0,
                        ball: { x: +this.ball.x.toFixed(1), y: +this.ball.y.toFixed(1), vx: 0, vy: 0 },
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
       this.broadcastState();
       this._lastSnap = Date.now();
-      return;
     }
-    // v1.98 separacao final = resolveContacts do cliente:
-    // corpos, bola, clamp da bola, repetido 4x, e a ultima
-    // palavra e dos corpos. Antes era so resolveBodies(false),
-    // que podia empurrar um jogador p/ dentro da bola e o
-    // estado enviado penetrava jogador x bola.
-    // v2.30: barreira de saida dura os 3s completos da contagem
-    // (quem sai se move/chuta livre; adversario so cruza no VAI)
-    // v2.30: bola em jogo nao derruba a barreira antes dos 3s
-    for (let k = 0; k < 4; k++) {
-      this.separatePair();
-      for (const p of this.players) this.separateBallShared(p);
-      this.clampBallInside(gy0, gy1);
-      this.clampKickoff(this.players[0], 0); // v2.02
-      this.clampKickoff(this.players[1], 1);
-    }
-    this.separatePair();
-    this.clampKickoff(this.players[0], 0); // ultima palavra: barreira
-    this.clampKickoff(this.players[1], 1);
   }
   separatePair() { // igual ao separatePair do cliente/offline
     // v1.98: iterativo (ate 12x) com clamp a cada iteracao,
@@ -903,8 +802,7 @@ class Match {
       const push = (min - d) / 2;
       a.x -= dx * push; a.y -= dy * push;
       c.x += dx * push; c.y += dy * push;
-      clampPlayer(a); clampPlayer(c);
-      this.clampKickoff(a, 0); this.clampKickoff(c, 1); // v2.02
+      this.clampPlayerBounds(a, 0); this.clampPlayerBounds(c, 1);
     }
   }
   collidePair() { // igual ao collidePair do cliente/offline:
@@ -942,138 +840,87 @@ class Match {
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
   }
-  // v2.47: claim e so aviso de intencao prevista no contato.
-  // O servidor exige contato real nas posicoes oficiais agora,
-  // valida id/cooldown/disputa/forca/direcao e recalcula o
-  // impulso. Foto com gap, cliente adulterado ou latencia sem
-  // contato oficial nao produz efeito; o latch do input segue
-  // pendente e pode disparar se o contato real acontecer.
+  // v2.48 claim = aviso de aperto que JA disparou dentro de 71
+  // na predicao do cliente. Servidor valida id/cooldown/foto
+  // (d <= 71,002 so arredondamento) e exige geometria oficial
+  // atual d<=71 ou amostra oficial recente d<=71; sem confirmar,
+  // pending curto do relogio do servidor e depois kick_reject.
+  // age/tr do cliente sao ignorados. Impulso recalculado aqui;
+  // posicao/velocidade da foto nunca sao adotadas.
   applyKickClaim(side, msg) {
     const p = this.players[side], b = this.ball;
-    // v2.16: rejeicao EXPLICITA + estado imediato. Antes o cliente
-    // que previu o chute so descobria pelo proximo estado e a bola
-    // fantasma voava ate a correcao (sensacao de lag no chute).
-    const reject = (reason) => { const c = this.clients[side];
-      // v2.27: kick_reject continua IMEDIATO; so o snapshot
-      // corretivo extra coalesce a ~10/s por partida (o tick ja
-      // manda estado a 60Hz; rajada de claims recusados nao vira
-      // rajada de estados p/ os dois).
-      if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(), tick: this.tick, // v2.36: cliente invalida state pre-reject
-        id: msg.id | 0, power: msg.power, reason: reason || 'invalid',
-        ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
-                vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
-      const nowR = Date.now();
-      if (nowR - this._lastRejectSnap >= 100) {
-        this._lastRejectSnap = nowR;
-        this.broadcastState();
-      } };
-    if (this.goalSeq) { // v2.24: sem chute na comemoracao (resolve o id)
+    const reject = reason =>
+      this.sendKickReject(side, msg.id | 0, msg.power, reason);
+    if (this.goalSeq) { // sem chute na comemoracao (resolve o id)
       if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
       else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
       return reject('goal'); }
     const isPass = msg.power === 350;
     if (!isPass && msg.power !== 640) return reject('power');
     const id = msg.id | 0;
-    // v1.75: id monotonico e ainda nao resolvido (antes bastava
-    // alternar ids p/ chutar a cada 45ms sem apertar)
     const resolved = isPass ? p.passResolved : p.kickResolved;
-    // DB: o latch (input kp) pode disparar o MESMO aperto antes
-    // do claim chegar (alcance 78 do servidor x 71 da predicao).
-    // Claim duplicado de aperto ja executado NAO e recusa: mandar
-    // kick_reject desfazia a bola prevista do chutador (vaivem).
+    // Claim duplicado de aperto ja executado (armado disparou
+    // antes do claim chegar) nao e recusa nem duplica o chute.
     if (id > 0 && id === (isPass ? p.passClaimId : p.kickClaimId)) return;
-    // id ja registrado pelos inputs (kp/pp) vale mesmo com salto
-    // >5 (apertos fora de alcance/congestionamento); sem registro,
-    // a janela +5 continua barrando id inventado.
+    const pendingExisting = isPass ? p.pendingPassClaim : p.pendingKickClaim;
+    if (pendingExisting && pendingExisting.id === id) return; // idempotente
     const registered = isPass ? p.passPresses : p.kickPresses;
     if (id <= resolved || (id > resolved + 5 && id > registered))
       return reject('id');
     if (isPass ? p.passCd > 0 : p.kickCd > 0) return reject('cooldown');
-    // v1.98: claim do outro lado dentro da janela de disputa e
-    // recusado E resolvido — sem resolver, o latch do input com
-    // o mesmo kp dispararia depois (duplo chute atrasado).
-    if (this.disputeBlocked(side, Date.now())) {
-      if (isPass) { p.passLatch = 0; p.passResolved = id;
-        p.passPresses = Math.max(p.passPresses, id); }
-      else { p.kickLatch = 0; p.kickResolved = id;
-        p.kickPresses = Math.max(p.kickPresses, id); }
-      return reject('dispute');
-    }
     const bx = Number(msg.bx), by = Number(msg.by);
     const bvx = Number(msg.bvx), bvy = Number(msg.bvy);
     const px = Number(msg.px), py = Number(msg.py);
     if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return reject('nan');
-    // v1.75: forca/direcao coerentes com a formula do offline.
-    // Antes passe de 350 podia lancar a bola a 830 em qualquer
-    // direcao, teleportar ~170px e ate colocar dentro da rede.
     const effIn = Number(msg.eff);
     const fakeEff = Math.round(msg.power * 0.38);
     if (effIn !== msg.power && effIn !== fakeEff) return reject('eff');
     const spd = Math.hypot(bvx, bvy);
     const spdCap = isPass ? 440 : (effIn === fakeEff ? 370 : BALL_MAX);
     if (spd > spdCap || spd < effIn * 0.45) return reject('speed');
-    // v2.47: a foto tambem precisa mostrar contato real. A
-    // tolerancia de 0,002 e so arredondamento de transporte;
-    // quem decide e a geometria oficial abaixo (eps 1e-6).
-    if (Math.hypot(bx - px, by - py) > CONTACT_R + 0.002)
-      return reject('no_contact');
+    const photoDx = bx - px, photoDy = by - py;
+    const photoD = Math.hypot(photoDx, photoDy);
+    if (photoD > ACTION_R + CLAIM_PHOTO_TOL) return reject('no_contact');
     if (Math.hypot(bx - b.x, by - b.y) > 130) return reject('ball_far');
     if (Math.hypot(px - p.x, py - p.y) > 130) return reject('player_far');
-    let geom = this.contactGeometry(p);
-    if (!geom && this.contactHistory) {
-      // Lag compensation autoritativa: contato real registrado
-      // pelo servidor nos ultimos 200ms (bola ja separou quando
-      // o claim chegou). Sem amostra oficial, nao ha chute.
-      const nowH = Date.now();
-      for (let i = this.contactHistory.length - 1; i >= 0; i--) {
-        const h = this.contactHistory[i];
-        if (nowH - h.at > 200) break;
-        if (h.side === side) { geom = h.geom; break; }
-      }
-    }
     let ax = clamp(Number(msg.ax) || 0, -1, 1), ay = clamp(Number(msg.ay) || 0, -1, 1);
     const am = Math.hypot(ax, ay);
     if (am > 1) { ax /= am; ay /= am; }
-    const pressEst = Number.isFinite(Number(msg.age))
-      ? Date.now() - clamp(Number(msg.age), 0, 600) - clamp(Number(msg.tr) || 0, 0, 60)
-      : null;
-    if (!geom) {
-      // Sem contato oficial agora: nenhum efeito. Guarda a
-      // intencao por 530ms p/ o contato real do servidor (DB
-      // com latencia), sem resolver o aperto nem adotar a foto.
-      const pending = { id, aim: { x: ax, y: ay }, eff: effIn,
-        pressEst, expiresAt: Date.now() + 530 + clamp(Number(msg.tr) || 0, 0, 200) * 2 };
-      if (isPass) p.pendingPassClaim = pending;
-      else p.pendingKickClaim = pending;
-      // Sem reject imediato: a predicao local continua coerente
-      // enquanto o contato oficial atrasado pela latencia nao
-      // acontece. Se expirar sem contato, tryPendingContactClaim
-      // manda kick_reject e nenhum efeito foi aplicado.
-      return;
-    }
-    const ux = geom.d > 0.001 ? geom.dx / geom.d : (side === 0 ? 1 : -1);
-    const uy = geom.d > 0.001 ? geom.dy / geom.d : 0;
-    const fake = !isPass && am > 0.25 && geom.d > CONTACT_R * 0.82 &&
+    // Coerencia da foto com a formula offline (fake sobre 71):
+    // prova que a predicao disparou; quem decide a elegibilidade
+    // e a geometria oficial abaixo.
+    const ux = photoD > 0.001 ? photoDx / photoD : Math.cos(p.face);
+    const uy = photoD > 0.001 ? photoDy / photoD : Math.sin(p.face);
+    const fake = !isPass && am > 0.25 && photoD > ACTION_R * 0.82 &&
       (ux * ax + uy * ay) / am < -0.35;
     const expectedEff = Math.round(fake ? msg.power * 0.38 : msg.power);
     if (effIn !== expectedEff) return reject('eff');
-    { // direcao prevista coerente com contato oficial + mira
+    {
       let mx = fake ? ux * 0.35 + ax * 0.65 : ux * 0.65 + ax * 0.35;
       let my = fake ? uy * 0.35 + ay * 0.65 : uy * 0.65 + ay * 0.35;
       const mm = Math.hypot(mx, my) || 1; mx /= mm; my /= mm;
       if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80)
         return reject('direction');
     }
-    if (pressEst !== null) {
-      if (isPass) p.passPressAt = pressEst; else p.kickPressAt = pressEst;
+    const nowMs = Date.now();
+    const geom = this.actionGeometry(p) ||
+      this.findActionHistory(side, nowMs);
+    if (!geom) {
+      // Sem confirmacao oficial agora: nenhum efeito. Pending
+      // curto (relogio do servidor) p/ a geometria oficial
+      // confirmar o disparo ja ocorrido na predicao; expirado
+      // sem confirmar, kick_reject no_contact sem efeito.
+      const pending = { id, aim: { x: ax, y: ay }, eff: effIn,
+        receivedAt: nowMs, expiresAt: nowMs + CLAIM_PENDING_MS };
+      if (isPass) p.pendingPassClaim = pending;
+      else p.pendingKickClaim = pending;
+      return;
     }
-    // Servidor recalcula e aplica; posicao/velocidade da foto
-    // nao sao adotadas. Sem contato oficial, nada acima mutou.
     if (isPass) p.pendingPassClaim = null; else p.pendingKickClaim = null;
-    const eff = this.applyContactKick(side, isPass, { x: ax, y: ay },
-      geom, id, Date.now());
+    const eff = this.applyActionKick(side, isPass, { x: ax, y: ay },
+      geom, id, nowMs, effIn);
     if (!eff) return reject('no_contact');
-    this.broadcastState(); // v2.16: jogadores+ack junto do evento
+    this.broadcastState();
   }
   broadcastState() {
     // v2.27: sem nenhum cliente vivo (socket real) nao monta
@@ -1101,6 +948,7 @@ class Match {
                                          // com o modelo de velocidade (curva/freio), nao reta
                                          ix: +(p.input.x||0).toFixed(3), iy: +(p.input.y||0).toFixed(3),
                                          kh: !!p.input.kh, ph: !!p.input.ph,
+                                         kp: p.kickPresses, pp: p.passPresses,
                                          ack: p.ack || 0 })),
       goalSeq: this.goalSeq ? { scorer: this.goalSeq.scorer,
         t: +Math.max(0, this.goalSeq.t).toFixed(2),
@@ -1164,11 +1012,17 @@ class Match {
         if (b.vx > 0) { const imp = b.vx;
           b.vx = -imp * restByImpact(imp, 0.45, WALL_REST, 300); b.vy *= 0.98; } }
     }
-    // v1.98: gol na MESMA ordem logica do offline — depois das
-    // paredes de fundo, antes de rede/postes (mesmo limiar e
-    // mesmos eventos; retorna o marcador ou -1)
-    if (b.y > gy0 && b.y < gy1 && (b.x + BALL_R < 0 || b.x - BALL_R > W))
-      return b.x < 0 ? 1 : 0;
+    // Gol na MESMA ordem do offline — depois das paredes de
+    // fundo, antes de rede/postes. v2.48: registra 1x, zera a
+    // velocidade no instante da deteccao (goal() offline) e
+    // CONTINUA rede/postes e os sub-passos restantes; a bola e
+    // pinada na posicao da deteccao no fim do tick.
+    if (!this.goalSeq && this._goalScorer < 0 &&
+        b.y > gy0 && b.y < gy1 && (b.x + BALL_R < 0 || b.x - BALL_R > W)) {
+      this._goalScorer = b.x < 0 ? 1 : 0;
+      this._goalBallX = b.x; this._goalBallY = b.y;
+      b.vx = 0; b.vy = 0;
+    }
     for (let side = 0; side < 2; side++) {
       if (side ? b.x <= W : b.x >= 0) continue;
       const segs = (gy0 === GY0 && gy1 === GY1) ? NET_SEGS[side] // v2.27 hoisted
@@ -1193,21 +1047,22 @@ class Match {
           b.vx -= tx * vt * 0.06; b.vy -= ty * vt * 0.06; }
       }
     }
-    return -1; // sem gol neste sub-passo
+    return this._goalScorer;
   }
-  separateBallShared(p) {
+  separateBallShared(p, side) {
     const b = this.ball;
     let dx = b.x - p.x, dy = b.y - p.y;
-    const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
+    let d = Math.hypot(dx, dy);
+    const min = COLLISION_R;
     if (d >= min) return;
-    if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
+    // degenerado igual cliente/offline: direcao pela face, d=1
+    if (d < 0.001) { dx = Math.cos(p.face); dy = Math.sin(p.face); d = 1; }
     else { dx /= d; dy /= d; }
-    const overlap = min - Math.max(d, 0.001);
+    const overlap = min - d;
     const invB = 1 / BALL_MASS, invP = 1 / PLAYER_MASS, tot = invB + invP;
     b.x += dx * overlap * (invB / tot); b.y += dy * overlap * (invB / tot);
     p.x -= dx * overlap * (invP / tot); p.y -= dy * overlap * (invP / tot);
-    clampPlayer(p);
-    this.clampKickoff(p, this.players.indexOf(p)); // v2.02
+    this.clampPlayerBounds(p, side);
     // v1.98: igual ao cliente — a bola separada nao pode ficar
     // fora da linha/rede (antes so os chamadores clampavam, e
     // nem todos: collideBall chamava sem clamp depois)
@@ -1242,12 +1097,12 @@ class Match {
   collideBall(p, side) { // contato classico com massa/momentum (offline)
     const b = this.ball;
     let dx = b.x - p.x, dy = b.y - p.y;
-    const d = Math.hypot(dx, dy), min = PLAYER_R + BALL_R;
+    const d = Math.hypot(dx, dy), min = COLLISION_R;
     if (d >= min) return;
-    // v2.30: toque de quem sai nao derruba a barreira (3s completos)
-    if (d < 0.001) { dx = p.x < W / 2 ? 1 : -1; dy = 0; }
+    // degenerado igual cliente/offline: direcao pela face
+    if (d < 0.001) { dx = Math.cos(p.face); dy = Math.sin(p.face); }
     else { dx /= d; dy /= d; }
-    this.separateBallShared(p);
+    this.separateBallShared(p, side);
     const rvx = b.vx - p.vx, rvy = b.vy - p.vy;
     const velRel = rvx * dx + rvy * dy;
     if (velRel < 0) {
@@ -4291,41 +4146,21 @@ server.on('upgrade', (req, socket) => {
                       pp: Number.isFinite(msg.pp) ? msg.pp | 0 : undefined };
           if (Number.isFinite(msg.seq)) p.pendingAck = Math.max(p.pendingAck || 0, msg.seq | 0);
           p.lastInputAt = Date.now(); // v1.98: validade do input (400ms)
-          // v1.73: aperto novo (contador) arma 1 disparo com a
-          // mira do aperto; soltar desarma apos janela curta de
-          // 100ms do aperto (toque rapido em alcance ainda sai,
-          // toque fora do alcance nao chuta sozinho depois).
-          const nowMs = Date.now();
-          // idem kp/pp: salto (apertos com input descartado) arma
-          // o ultimo aperto; antes >+5 nunca registrava e o botao
-          // morria p/ o resto da partida. Cooldown/disputa/
-          // plausibilidade continuam limitando o disparo.
+          // v2.48: aperto novo (contador) registra o disparo.
+          // CHUTE arma somente se kh segurado neste input; soltar
+          // (kh=false) desarma na hora. PASSE nao arma nada: so o
+          // claim do aperto que disparou na predicao vale. Sem
+          // buffer pos-soltar e sem cross-supersede entre botoes.
           if (p.input.kp !== undefined && p.input.kp > p.kickPresses &&
               p.input.kp > p.kickResolved) {
             p.kickPresses = p.input.kp;
-            p.kickLatch = nowMs + KICK_LATCH_MS; p.kickFired = false;
-            p.kickPressAt = nowMs; p.kickCancelAt = 0;
-            p.kickAim = { x: clamp(Number(msg.kax) || 0, -1, 1),
-                          y: clamp(Number(msg.kay) || 0, -1, 1) };
-            // v2.37 DB: CHUTE novo supera passe armado nao segurado
-            if (p.passLatch && p.input.ph === false) {
-              p.passLatch = 0; p.passResolved = p.passPresses; }
+            p.kickArmed = p.input.kh === true;
           }
           if (p.input.pp !== undefined && p.input.pp > p.passPresses &&
               p.input.pp > p.passResolved) {
             p.passPresses = p.input.pp;
-            p.passLatch = nowMs + KICK_LATCH_MS; p.passFired = false;
-            p.passPressAt = nowMs; p.passCancelAt = 0;
-            p.passAim = { x: clamp(Number(msg.pax) || 0, -1, 1),
-                          y: clamp(Number(msg.pay) || 0, -1, 1) };
-            // v2.37: PASSE novo supera chute armado nao segurado
-            if (p.kickLatch && p.input.kh === false) {
-              p.kickLatch = 0; p.kickResolved = p.kickPresses; }
           }
-          if (p.input.kh === false && p.kickLatch && !p.kickCancelAt)
-            p.kickCancelAt = Math.max(nowMs, p.kickPressAt + 530); // v2.37 DB: janela do toque rapido = buffer 500 do cliente + transito/tick (era 100: segundo toque morria antes do contato)
-          if (p.input.ph === false && p.passLatch && !p.passCancelAt)
-            p.passCancelAt = Math.max(nowMs, p.passPressAt + 530); // v2.37 idem
+          if (p.input.kh === false) p.kickArmed = false;
         }
         break;
       case 'kick_fire': // v1.73: claim do chute previsto no cliente
@@ -4364,8 +4199,9 @@ server.on('upgrade', (req, socket) => {
     // desconectado corria/chutava com o ultimo input por 30s)
     if (client.match) {
       const p = client.match.players[client.side];
-      if (p) p.input = { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false,
+      if (p) { p.input = { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false,
                          kp: p.kickPresses, pp: p.passPresses };
+        p.kickArmed = false; }
     }
     // v2.27: save cosmetico pendente flush ja na desconexao
     // (async, serializado) em vez de esperar a janela de 1s.
@@ -4428,7 +4264,8 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   WALLET_FLOOR, applyWalletFloor,
-  rankedDb: () => rankedDb, Match, CONTACT_R, CONTACT_EPS, // v2.47 contato real
+  rankedDb: () => rankedDb, Match, ACTION_R, COLLISION_R,
+  CLAIM_PENDING_MS, ACTION_HISTORY_MS, ACTION_HISTORY_MAX, // v2.48 fisica = offline
   // v2.27 performance (teste unitario/integracao)
   wsFrame, sortedPlayers, invalidateSortedPlayers, positionOf,
   scheduleSaveRankedDb, flushSaveRankedDbAsync, flushSaveRankedDbSync,
