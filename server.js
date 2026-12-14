@@ -855,7 +855,7 @@ class Match {
       // corretivo extra coalesce a ~10/s por partida (o tick ja
       // manda estado a 60Hz; rajada de claims recusados nao vira
       // rajada de estados p/ os dois).
-      if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
+      if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(), tick: this.tick, // v2.36: cliente invalida state pre-reject
         id: msg.id | 0, power: msg.power, reason: reason || 'invalid',
         ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
                 vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
