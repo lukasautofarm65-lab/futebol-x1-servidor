@@ -59,7 +59,7 @@ async function withServer(cfg, fn) {
       clientSecret: 'client-secret-ficticio',
       webhookSecret: 'webhook-secret-ficticio',
       productId: 'prod1',
-      offerId: '',
+      offerId: 'offer-main',
       intentCreateKey: 'admin-key-ficticia',
       requireCreateKey: true,
       corsOrigin: 'https://teste.example',
@@ -377,15 +377,32 @@ async function withServer(cfg, fn) {
         return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
       }
       return mockResponse(201, { id: 'order-sem-qr', status: 'waiting_payment',
-        amount: '10.00', code: 'missing_qr', message: 'Sem QR ' + sensitiveError });
+        amount: '10.00', product: { id: 'produto-diferente' },
+        offer: { id: 'oferta-diferente', price: 10 },
+        customer: { name: 'Maria Silva', email: 'maria@example.com' },
+        pix: { expirationDate: '2026-12-14T23:59:59Z',
+          secretValue: sensitiveError },
+        code: 'missing_qr', message: 'Sem QR ' + sensitiveError });
     }, 'invalid');
     ok(invalidCharge.status === 200 && invalidCharge.body.ok === false &&
       invalidCharge.body.reason === 'cakto_resposta_invalida' &&
       invalidCharge.body.caktoStage === 'payments' &&
       invalidCharge.body.caktoStatus === 201 &&
       invalidCharge.body.caktoError.code === 'missing_qr' &&
-      !JSON.stringify(invalidCharge.body).includes('Maria Silva'),
-      'resposta Cakto inválida vira HTTP 200 diagnosticável e sanitizada');
+      invalidCharge.body.caktoValidation.hasOrderId === true &&
+      invalidCharge.body.caktoValidation.hasQrCode === false &&
+      invalidCharge.body.caktoValidation.amountCents === 1000 &&
+      invalidCharge.body.caktoValidation.returnedStatus === 'waiting_payment' &&
+      invalidCharge.body.caktoValidation.productIdPresent === true &&
+      invalidCharge.body.caktoValidation.productIdMatch === false &&
+      invalidCharge.body.caktoValidation.offerIdPresent === true &&
+      invalidCharge.body.caktoValidation.offerIdMatch === false &&
+      invalidCharge.body.caktoValidation.topLevelKeys.includes('customer') &&
+      invalidCharge.body.caktoValidation.topLevelKeys.includes('pix') &&
+      invalidCharge.body.caktoValidation.pixKeys.join(',') ===
+        'expirationDate,secretValue' &&
+      !/Maria Silva|maria@example|order-sem-qr|produto-diferente|oferta-diferente|2026-12-14T23:59:59Z|cb_fail|device-fingerprint|client-secret|webhook-secret|admin-key|token-que/.test(JSON.stringify(invalidCharge.body)),
+      'resposta Cakto inválida traz detalhe seguro de validação sem valores sensíveis');
     const corsFailCfg = { ...cfg, logger: () => {},
       storeFile: path.join(tmp, 'charge-cors-fail.json'),
       fetchImpl: async url => {

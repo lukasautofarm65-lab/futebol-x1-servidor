@@ -396,6 +396,7 @@ function safeCaktoErrorText(value, cfg, maxLength, extraSensitive) {
   text = text
     .replace(/https?:\/\/[^\s?]+(?:\?[^\s]*)?/gi, '[url]')
     .replace(/\bBearer\s+[^\s,;}"']+/gi, 'Bearer [redigido]')
+    .replace(/\bcb_[A-Za-z0-9_-]{8,200}\b/g, '[redigido]')
     .replace(/\b(access_token|refresh_token|client_secret|client_id|authorization|x-recarga-key|password|senha|secret|token)(\s*[:=]\s*)[^\s,;}"']+/gi,
       '$1$2[redigido]')
     .replace(/\b\d{3}[.\s]\d{3}[.\s]\d{3}[-\s]\d{2}\b/g, '[cpf]')
@@ -625,7 +626,37 @@ function expireIntentIfNeeded(intent, now = Date.now()) {
   return false;
 }
 const chargeLocks = new Map();
-function caktoChargeFailure(reason, stage, source, cfg, sensitive) {
+function safeResponseKeys(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.keys(value)
+    .filter(key => /^[A-Za-z0-9_.-]{1,64}$/.test(key))
+    .slice(0, 50);
+}
+function caktoValidationDetail(data, cfg, extracted) {
+  const response = data && typeof data === 'object' && !Array.isArray(data)
+    ? data : {};
+  const pix = response.pix && typeof response.pix === 'object' &&
+    !Array.isArray(response.pix) ? response.pix : {};
+  const productId = extracted.productId || '';
+  const offerId = extracted.offerId || '';
+  return {
+    hasOrderId: !!extracted.orderId,
+    hasQrCode: !!extracted.qrCode,
+    amountCents: amountCents(response),
+    returnedStatus: typeof response.status === 'string' &&
+      /^[A-Za-z0-9_.-]{1,64}$/.test(response.status)
+      ? response.status : null,
+    productIdPresent: !!productId,
+    productIdMatch: productId && cfg.productId
+      ? productId === String(cfg.productId) : null,
+    offerIdPresent: !!offerId,
+    offerIdMatch: offerId && cfg.offerId
+      ? offerId === String(cfg.offerId) : null,
+    topLevelKeys: safeResponseKeys(response),
+    pixKeys: safeResponseKeys(pix)
+  };
+}
+function caktoChargeFailure(reason, stage, source, cfg, sensitive, validation) {
   // HTTP 200 + ok:false: proxy/CDN não substitui o corpo e o cliente
   // consegue distinguir recusa da Cakto de falta de conexão.
   const body = { ok: false, reason, caktoStage: stage };
@@ -640,6 +671,7 @@ function caktoChargeFailure(reason, stage, source, cfg, sensitive) {
     caktoError = sanitizeCaktoError(source.caktoError, cfg, sensitive);
   }
   if (caktoError) body.caktoError = caktoError;
+  if (validation) body.caktoValidation = validation;
   return { status: 200, body };
 }
 async function createCharge(store, body, cfg, client) {
@@ -711,12 +743,15 @@ async function createCharge(store, body, cfg, client) {
     const expiresAt = (data.pix && data.pix.expirationDate) || null;
     const productId = String((data.product && data.product.id) || data.productId || '');
     const offerId = String((data.offer && data.offer.id) || data.offerId || '');
-    if (!orderId || !qrCode || amountCents(data) !== PACKAGE.priceCents ||
+    const validation = caktoValidationDetail(data, cfg,
+      { orderId, qrCode, productId, offerId });
+    if (!orderId || !qrCode || validation.amountCents !== PACKAGE.priceCents ||
         (cfg.productId && productId && productId !== String(cfg.productId)) ||
         (cfg.offerId && offerId && offerId !== String(cfg.offerId)) ||
         !['waiting_payment', 'pending'].includes(String(data.status))) {
       return caktoChargeFailure(
-        'cakto_resposta_invalida', 'payments', result, cfg, sensitive);
+        'cakto_resposta_invalida', 'payments', result, cfg, sensitive,
+        validation);
     }
     intent.orderId = orderId;
     intent.pixQrCode = qrCode;
