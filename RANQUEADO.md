@@ -248,3 +248,20 @@ servidor nem expostos a outros jogadores.
   temporada_solsticio 120💎 até 31/01/2027, presente rank_gift_skin
   idempotente por reqId, conjuntos/títulos cosméticos em profile.shop.
 - MIN_CLIENT_VERSION 211 (só fila). Teste test-shop-v211.js 49/49.
+
+## v2.12 — Loja reconstruída + catálogo de skins novo
+- Skins: 25 novas (5 Comum/Rara/Épica/Lendária/Mítica) + Mestre
+  das Chamas (2.020 pts, fora de venda). Catálogo antigo removido.
+  Migração: skin antiga comprada reembolsa 1x (preço pago da
+  auditoria quando existe; senão tabela antiga), iniciais/conquista
+  sem reembolso, equipada antiga volta para Arena Azul, Mestre
+  preservada. Idempotente (antigas saem da posse).
+- Cosméticos genéricos autoritativos: bolas 11, rastros 10,
+  emojis 10, comemorações 8, portais 6. Mensagens
+  rank_buy_item (idempotente), rank_equip_item (null desequipa),
+  rank_toggle_favorite (favoritos persistentes, chave skin:id
+  ou id do item). Perfil expõe cosmeticsOwned/equippedCosmetics/
+  favorites. Cashback 1ª compra vale também p/ itens.
+- Diamantes com dinheiro real: NÃO existe compra. Categoria no
+  cliente é vitrine bloqueada EM BREVE, sem handler no servidor.
+- MIN_CLIENT_VERSION=212.

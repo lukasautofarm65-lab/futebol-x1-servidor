@@ -1057,7 +1057,7 @@ function achievementMet(id, p) {
 // ---------- v2.04: carteira, skins, missoes, diaria ----------
 // Economia separada do ranking: moedas/diamantes NAO compram
 // pontos/patente. Skins sao cosmeticas (cliente desenha as 5).
-const MIN_CLIENT_VERSION = 211; // v2.11 loja (era 206 na v2.06)
+const MIN_CLIENT_VERSION = 212; // v2.12 loja reconstruida
 const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
   5 * 60 * 1000); // env so p/ teste/ajuste operacional
 const START_COINS = 340, START_DIAMONDS = 20;
@@ -1065,41 +1065,216 @@ const START_COINS = 340, START_DIAMONDS = 20;
 // venda. Ids legados preservados (neon/ouro/fogo/branco/
 // listras): quem ja tinha continua tendo, sem tirar nada.
 const SKIN_CATALOG = {
-  // diamantes (Epica/Lendaria)
-  fogo: { diamonds: 120 }, fenix: { diamonds: 110 },
-  buraco: { diamonds: 130 }, tita: { diamonds: 100 },
-  deus: { diamonds: 105 }, celestial: { diamonds: 115 },
-  veneno: { diamonds: 95 }, galaxia: { diamonds: 55 },
-  lava: { diamonds: 50 }, cristal: { diamonds: 90 },
-  ouro: { diamonds: 85 }, platina: { diamonds: 60 },
-  neon: { diamonds: 25 }, neonrosa: { diamonds: 30 },
-  neonverde: { diamonds: 30 }, samurai: { diamonds: 45 },
-  pirata: { diamonds: 40 }, robo: { diamonds: 48 },
-  caveira: { diamonds: 95 }, lobo: { diamonds: 42 },
-  tigre: { diamonds: 46 }, aguia: { diamonds: 44 },
-  tubarao: { diamonds: 52 }, farao: { diamonds: 100 },
-  viking: { diamonds: 47 }, ninja: { diamonds: 43 },
-  mago: { diamonds: 54 }, cavaleiro: { diamonds: 98 },
-  sol: { diamonds: 38 }, eclipse: { diamonds: 150 },
-  // ouro/moedas (Comum/Rara)
-  classicoazul: { coins: 200 }, classicovm: { coins: 200 },
-  listras: { coins: 600 }, branco: { coins: 300 },
-  brasil: { coins: 800 }, argentina: { coins: 750 },
-  preto: { coins: 350 }, verde: { coins: 300 },
-  laranja: { coins: 900 }, roxo: { coins: 450 },
-  mestre: { master: true }, // exclusiva: so ao alcancar 2020 pts
-  // v2.11 conquista: NAO compraveis, concessao automatica
-  // permanente ao bater a meta (ver ACHIEVEMENT_SKINS)
-  conq_vitorias: { achievement: true },
-  conq_gols: { achievement: true },
-  conq_ouro: { achievement: true },
-  conq_diamante: { achievement: true },
-  conq_sequencia: { achievement: true },
-  conq_partidas: { achievement: true },
-  // v2.11 limitada de temporada: compravel so ate o prazo;
-  // depois bloqueia a compra, posse/equipar seguem valendo
-  temporada_solsticio: { diamonds: 120, seasonal: true },
+  arena_azul: { free: true }, // inicial de toda conta
+  campo_verde: { coins: 200 },
+  areia_dourada: { coins: 250 },
+  noite_roxa: { coins: 300 },
+  vermelho_rua: { coins: 350 },
+  gelo_claro: { coins: 500 },
+  neon_lima: { coins: 600 },
+  laranja_turbo: { coins: 700 },
+  rosa_choque: { coins: 800 },
+  grafite_ouro: { coins: 900 },
+  tempestade: { diamonds: 35 },
+  vulcao: { diamonds: 40 },
+  oceano_profundo: { diamonds: 45 },
+  floresta_neon: { diamonds: 50 },
+  ametista: { diamonds: 55 },
+  dragao_carmesim: { diamonds: 85 },
+  fenix_solar: { diamonds: 90 },
+  titan_glacial: { diamonds: 95 },
+  imperador: { diamonds: 100 },
+  celestial_ouro: { diamonds: 110 },
+  eclipse_eterno: { diamonds: 130 },
+  buraco_cosmico: { diamonds: 140 },
+  deus_raio: { diamonds: 150 },
+  rei_sombras: { diamonds: 160 },
+  supernova: { diamonds: 175 },
+  mestre: { master: true }, // exclusiva 2020 pts
 };
+
+const LEGACY_SKIN_PRICES = {
+  fogo: { diamonds: 120 },
+  fenix: { diamonds: 110 },
+  buraco: { diamonds: 130 },
+  tita: { diamonds: 100 },
+  deus: { diamonds: 105 },
+  celestial: { diamonds: 115 },
+  veneno: { diamonds: 95 },
+  galaxia: { diamonds: 55 },
+  lava: { diamonds: 50 },
+  cristal: { diamonds: 90 },
+  ouro: { diamonds: 85 },
+  platina: { diamonds: 60 },
+  neon: { diamonds: 25 },
+  neonrosa: { diamonds: 30 },
+  neonverde: { diamonds: 30 },
+  samurai: { diamonds: 45 },
+  pirata: { diamonds: 40 },
+  robo: { diamonds: 48 },
+  caveira: { diamonds: 95 },
+  lobo: { diamonds: 42 },
+  tigre: { diamonds: 46 },
+  aguia: { diamonds: 44 },
+  tubarao: { diamonds: 52 },
+  farao: { diamonds: 100 },
+  viking: { diamonds: 47 },
+  ninja: { diamonds: 43 },
+  mago: { diamonds: 54 },
+  cavaleiro: { diamonds: 98 },
+  sol: { diamonds: 38 },
+  eclipse: { diamonds: 150 },
+  classicoazul: { coins: 200 },
+  classicovm: { coins: 200 },
+  listras: { coins: 600 },
+  branco: { coins: 300 },
+  brasil: { coins: 800 },
+  argentina: { coins: 750 },
+  preto: { coins: 350 },
+  verde: { coins: 300 },
+  laranja: { coins: 900 },
+  roxo: { coins: 450 },
+  temporada_solsticio: { diamonds: 120 }
+};
+
+// v2.12: catalogo de skins refeito (25 novas + Mestre). Quem
+// tinha skin antiga comprada recebe reembolso 1x: preco pago
+// registrado na auditoria quando existe; senao preco de tabela
+// antigo. Conquista/Mestre/iniciais sem custo nao reembolsam
+// (Mestre e preservada). Idempotente: as antigas saem da posse
+// na migracao, entao rodar de novo nao reembolsa outra vez.
+const STARTER_SKIN = 'arena_azul';
+function migrateLegacySkins(player, auditIn) {
+  if (!Array.isArray(player.skinsOwned)) player.skinsOwned = [];
+  const audit = Array.isArray(auditIn) ? auditIn : [];
+  let refundCoins = 0, refundDiamonds = 0; const removed = [];
+  const kept = [];
+  for (const id of player.skinsOwned) {
+    if (SKIN_CATALOG[id]) { if (!kept.includes(id)) kept.push(id); continue; }
+    removed.push(id);
+    if (id === 'neon' || id === 'classicoazul') continue; // iniciais sem custo
+    const paid = audit.filter(a => a && a.type === 'purchase' &&
+      a.playerId === player.id && a.skin === id)
+      .sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+    if (paid && paid.pricePaid > 0 &&
+        (paid.currency === 'coins' || paid.currency === 'diamonds')) {
+      if (paid.currency === 'coins') refundCoins += paid.pricePaid;
+      else refundDiamonds += paid.pricePaid;
+    } else if (LEGACY_SKIN_PRICES[id]) {
+      const c = LEGACY_SKIN_PRICES[id];
+      if (c.coins) refundCoins += c.coins;
+      else if (c.diamonds) refundDiamonds += c.diamonds;
+    }
+  }
+  player.skinsOwned = kept;
+  if (!player.skinsOwned.includes(STARTER_SKIN))
+    player.skinsOwned.unshift(STARTER_SKIN);
+  if ((player.points || 0) >= 2020 &&
+      !player.skinsOwned.includes('mestre'))
+    player.skinsOwned.push('mestre');
+  if (!player.skinsOwned.includes(player.equippedSkin))
+    player.equippedSkin = STARTER_SKIN;
+  if (removed.length) {
+    player.coins = (player.coins || 0) + refundCoins;
+    player.diamonds = (player.diamonds || 0) + refundDiamonds;
+    player.skinMigration212 = { at: Date.now(), removed,
+      refundCoins, refundDiamonds };
+    try { if (rankedDb && Array.isArray(rankedDb.shopAudit))
+      rankedDb.shopAudit.push({ type: 'skin_migration_212',
+        playerId: player.id, removed, refundCoins,
+        refundDiamonds, at: Date.now() }); } catch (e) {}
+  }
+  return { removed, refundCoins, refundDiamonds };
+}
+// ---------- v2.12: loja reconstruida (cosmeticos genericos) ----------
+// Bolas/rastros/emojis/comemoracoes/portais: compra e equipar
+// autoritativos no servidor, mesma carteira. Item conhecido e
+// direto (sem bau aleatorio). Diamantes com dinheiro real NAO
+// existem: a categoria no cliente e vitrine bloqueada (EM BREVE),
+// sem handler de compra aqui.
+const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal'];
+const COSMETIC_CATALOG = {
+  ball_arena: { type: 'ball', free: true },
+  ball_classica: { type: 'ball', coins: 250 },
+  ball_tecnologica: { type: 'ball', diamonds: 35 },
+  ball_flamejante: { type: 'ball', diamonds: 45 },
+  ball_eletrica: { type: 'ball', diamonds: 45 },
+  ball_espacial: { type: 'ball', diamonds: 55 },
+  ball_dourada: { type: 'ball', diamonds: 70 },
+  ball_lendaria: { type: 'ball', diamonds: 95 },
+  ball_futurista: { type: 'ball', coins: 900 },
+  ball_cosmica: { type: 'ball', diamonds: 80 },
+  ball_edicao: { type: 'ball', diamonds: 110 },
+  trail_fumaca: { type: 'trail', coins: 300 },
+  trail_fogo: { type: 'trail', diamonds: 40 },
+  trail_eletrica: { type: 'trail', diamonds: 40 },
+  trail_estrelas: { type: 'trail', diamonds: 35 },
+  trail_particulas: { type: 'trail', coins: 500 },
+  trail_verde: { type: 'trail', coins: 350 },
+  trail_roxa: { type: 'trail', diamonds: 38 },
+  trail_dourada: { type: 'trail', diamonds: 60 },
+  trail_cosmica: { type: 'trail', diamonds: 75 },
+  trail_diamantes: { type: 'trail', diamonds: 90 },
+  emoji_feliz: { type: 'emoji', coins: 150 },
+  emoji_raivoso: { type: 'emoji', coins: 200 },
+  emoji_surpreso: { type: 'emoji', coins: 200 },
+  emoji_rindo: { type: 'emoji', coins: 250 },
+  emoji_troll: { type: 'emoji', diamonds: 25 },
+  emoji_chorando: { type: 'emoji', coins: 250 },
+  emoji_confuso: { type: 'emoji', coins: 300 },
+  emoji_impressionado: { type: 'emoji', diamonds: 20 },
+  emoji_vitorioso: { type: 'emoji', diamonds: 30 },
+  emoji_especial: { type: 'emoji', diamonds: 45 },
+  celeb_confetes: { type: 'celebration', free: true },
+  celeb_fogos: { type: 'celebration', diamonds: 40 },
+  celeb_explosao: { type: 'celebration', diamonds: 45 },
+  celeb_estrelas: { type: 'celebration', coins: 600 },
+  celeb_neon: { type: 'celebration', diamonds: 38 },
+  celeb_dourada: { type: 'celebration', diamonds: 65 },
+  celeb_cosmica: { type: 'celebration', diamonds: 80 },
+  celeb_lendaria: { type: 'celebration', diamonds: 100 },
+  portal_azul: { type: 'portal', coins: 700 },
+  portal_roxo: { type: 'portal', diamonds: 40 },
+  portal_cosmico: { type: 'portal', diamonds: 70 },
+  portal_fogo: { type: 'portal', diamonds: 50 },
+  portal_eletrico: { type: 'portal', diamonds: 50 },
+  portal_dourado: { type: 'portal', diamonds: 85 },
+};
+const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
+  emoji: null, celebration: 'celeb_confetes', portal: null };
+function cosmeticPrice(item) {
+  const c = COSMETIC_CATALOG[item];
+  if (!c || c.free) return null;
+  const currency = c.diamonds ? 'diamonds' : 'coins';
+  return { currency, price: c[currency] };
+}
+function validFavoriteKey(key) {
+  if (typeof key !== 'string' || key.length > 64) return false;
+  if (key.startsWith('skin:')) return !!SKIN_CATALOG[key.slice(5)];
+  return !!COSMETIC_CATALOG[key];
+}
+function normalizeCosmetics(p) {
+  const owned = Array.isArray(p.cosmeticsOwned)
+    ? [...new Set(p.cosmeticsOwned.filter(id => COSMETIC_CATALOG[id]))]
+    : [];
+  for (const [id, c] of Object.entries(COSMETIC_CATALOG))
+    if (c.free && !owned.includes(id)) owned.push(id);
+  p.cosmeticsOwned = owned;
+  const eq = (p.equippedCosmetics &&
+    typeof p.equippedCosmetics === 'object')
+    ? p.equippedCosmetics : {};
+  p.equippedCosmetics = {};
+  for (const type of COSMETIC_TYPES) {
+    const id = eq[type] === undefined ? COSMETIC_DEFAULTS[type] : eq[type];
+    p.equippedCosmetics[type] =
+      (id && COSMETIC_CATALOG[id] &&
+       COSMETIC_CATALOG[id].type === type && owned.includes(id))
+        ? id : COSMETIC_DEFAULTS[type];
+  }
+  p.favorites = Array.isArray(p.favorites)
+    ? [...new Set(p.favorites.filter(validFavoriteKey))].slice(0, 200)
+    : [];
+}
 // ---------- v2.11: loja (oferta/cashback/presente/conjuntos) ----------
 const SEASONAL_SKIN = 'temporada_solsticio';
 // Prazo oficial da limitada; env so p/ teste/ajuste operacional
@@ -1111,40 +1286,10 @@ const OFFER_DISCOUNT_PCT = 30;
 // Metas das skins de conquista (stats reais da conta:
 // w/gf/points/bestStreak/partidas=w+d+l). Progresso exibido
 // e limitado a meta em profile.shop.achievementSkins.
-const ACHIEVEMENT_SKINS = [
-  { skin: 'conq_vitorias', target: 10,
-    label: 'Vença 10 partidas ranqueadas',
-    progress: p => p.stats.w },
-  { skin: 'conq_gols', target: 50,
-    label: 'Marque 50 gols em partidas ranqueadas',
-    progress: p => p.stats.gf },
-  { skin: 'conq_ouro', target: 420,
-    label: 'Alcance 420 pontos (patente Ouro)',
-    progress: p => p.points },
-  { skin: 'conq_diamante', target: 1020,
-    label: 'Alcance 1.020 pontos (patente Diamante)',
-    progress: p => p.points },
-  { skin: 'conq_sequencia', target: 5,
-    label: 'Vença 5 partidas ranqueadas seguidas',
-    progress: p => p.stats.bestStreak },
-  { skin: 'conq_partidas', target: 25,
-    label: 'Jogue 25 partidas ranqueadas',
-    progress: p => p.stats.w + p.stats.d + p.stats.l },
-];
+const ACHIEVEMENT_SKINS = []; // v2.12: skins de conquista removidas
 // Conjuntos cosmeticos: possuir TODAS as skins do conjunto
 // desbloqueia o titulo (so exibicao, sem vantagem).
-const SKIN_SETS = [
-  { id: 'fogo', name: 'Conjunto Fogo', title: 'Coração de Fogo',
-    skins: ['fogo', 'lava', 'fenix', 'sol'] },
-  { id: 'gelo', name: 'Conjunto Gelo', title: 'Sangue Frio',
-    skins: ['cristal', 'branco', 'platina'] },
-  { id: 'galaxia', name: 'Conjunto Galáxia',
-    title: 'Viajante das Estrelas',
-    skins: ['galaxia', 'buraco', 'eclipse', 'celestial'] },
-  { id: 'realeza', name: 'Conjunto Realeza',
-    title: 'Majestade da Arena',
-    skins: ['ouro', 'farao', 'cavaleiro', 'mestre'] },
-];
+const SKIN_SETS = []; // v2.12: conjuntos antigos removidos
 // Concessao automatica e idempotente das skins de conquista
 // (permanente: nunca remove, mesmo se os pontos cairem).
 // Chamada na normalizacao (boot/auth), no profileOf e apos
@@ -1171,7 +1316,7 @@ const OFFER_SKINS = Object.keys(SKIN_CATALOG).filter(id => {
   const c = SKIN_CATALOG[id];
   return (c.coins || c.diamonds) && !c.master &&
     !c.achievement && !c.seasonal &&
-    id !== 'neon' && id !== 'classicoazul';
+    id !== STARTER_SKIN;
 });
 function dailyOffer(at) {
   const day = dayKey(at); // YYYY-MM-DD em SP
@@ -1192,7 +1337,7 @@ function dailyOffer(at) {
 // demais preco base (precos base do catalogo preservados).
 function priceForSkin(skin, at) {
   const cost = SKIN_CATALOG[skin];
-  if (!cost || cost.master || cost.achievement) return null;
+  if (!cost || cost.master || cost.achievement || cost.free) return null;
   const currency = cost.diamonds ? 'diamonds' : 'coins';
   const basePrice = cost[currency];
   const offer = dailyOffer(at);
@@ -1225,14 +1370,17 @@ function shopView(player, at) {
   return {
     offer: dailyOffer(t),
     seasonal: { skin: SEASONAL_SKIN, endsAt: SEASONAL_ENDS_AT,
-      available: seasonalAvailable(t),
+      available: false, // v2.12 limitada removida
       currency: 'diamonds',
-      price: SKIN_CATALOG[SEASONAL_SKIN].diamonds,
+      price: (SKIN_CATALOG[SEASONAL_SKIN] || {}).diamonds || 0,
       owned: player.skinsOwned.includes(SEASONAL_SKIN) },
     firstPurchaseBonusAvailable:
       (player.shopState || {}).lastFirstPurchaseDay !== dayKey(t),
     titles: sets.filter(s => s.complete).map(s => s.title),
     sets,
+    cosmeticsOwned: (player.cosmeticsOwned || []).slice(),
+    equippedCosmetics: Object.assign({}, player.equippedCosmetics),
+    favorites: (player.favorites || []).slice(),
     achievementSkins: ACHIEVEMENT_SKINS.map(def => ({
       skin: def.skin,
       owned: player.skinsOwned.includes(def.skin),
@@ -1374,7 +1522,7 @@ function emptyRankedDb() {
   return { players: {}, matches: {}, audit: [], reports: [], flags: [],
            pendingNotices: {}, shopAudit: [] }; // v2.11 loja
 }
-function normalizePlayer(p) {
+function normalizePlayer(p, auditIn) {
   p.stats = Object.assign({ w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0,
     bestStreak: 0, peakPoints: p.points || 0 }, p.stats || {});
   p.achievements = p.achievements || {};
@@ -1393,14 +1541,8 @@ function normalizePlayer(p) {
     ? Math.max(0, Math.floor(v)) : dflt;
   p.coins = nonNegInt(p.coins, START_COINS);
   p.diamonds = nonNegInt(p.diamonds, START_DIAMONDS);
-  p.skinsOwned = Array.isArray(p.skinsOwned)
-    ? [...new Set(p.skinsOwned.filter(s => SKIN_CATALOG[s]))] : [];
-  for (const st of ['classicoazul', 'neon'])
-    if (!p.skinsOwned.includes(st)) p.skinsOwned.unshift(st);
-  if ((p.points||0) >= 2020 && !p.skinsOwned.includes('mestre'))
-    p.skinsOwned.push('mestre'); // exclusiva de Mestre, permanente
-  grantAchievementSkins(p); // v2.11: conquista ja batida concede
-  if (!p.skinsOwned.includes(p.equippedSkin)) p.equippedSkin = 'neon';
+  migrateLegacySkins(p, auditIn); // v2.12 reembolso + catalogo novo
+  normalizeCosmetics(p); // v2.12 cosmeticos + favoritos
   // v2.11 estado da loja: dia do ultimo cashback de 1a compra
   // + presentes ja processados (idempotencia por reqId)
   const ss = (p.shopState && typeof p.shopState === 'object')
@@ -1449,7 +1591,7 @@ function loadRankedDb() {
       if (!db || typeof db.players !== 'object' || !db.players) throw new Error('formato');
       const out = Object.assign(emptyRankedDb(), db);
       if (!Array.isArray(out.shopAudit)) out.shopAudit = []; // v2.11
-      for (const id of Object.keys(out.players)) normalizePlayer(out.players[id]);
+      for (const id of Object.keys(out.players)) normalizePlayer(out.players[id], out.shopAudit);
       if (file !== RANKED_DATA_FILE)
         console.log('ranqueado: arquivo principal ilegivel, recuperado de', file);
       return out;
@@ -1495,7 +1637,10 @@ function createAccount(name, google) {
     stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
     achievements: {}, history: [], evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
-    skinsOwned: ['neon', 'classicoazul'], equippedSkin: 'neon',
+    skinsOwned: [STARTER_SKIN], equippedSkin: STARTER_SKIN,
+    cosmeticsOwned: ['ball_arena', 'celeb_confetes'],
+    equippedCosmetics: Object.assign({}, COSMETIC_DEFAULTS),
+    favorites: [],
     friends: [], blocked: [],
     missions: freshMissions(dayKey(now)),
     daily: { lastDay: '', streak: 0 },
@@ -1569,6 +1714,9 @@ function profileOf(player) {
     coins: player.coins, diamonds: player.diamonds,
     skinsOwned: player.skinsOwned.slice(),
     equippedSkin: player.equippedSkin,
+    cosmeticsOwned: (player.cosmeticsOwned || []).slice(),
+    equippedCosmetics: Object.assign({}, player.equippedCosmetics),
+    favorites: (player.favorites || []).slice(),
     masterSkinUnlocked: player.skinsOwned.includes('mestre'),
     friendCode: player.id,
     online: onlineCount(),
@@ -1615,6 +1763,18 @@ function verifyIntegrity() {
     if (!p.skinsOwned.includes(p.equippedSkin) ||
         p.skinsOwned.some(s => !SKIN_CATALOG[s]))
       issues.push(p.id + ': skin equipada/possuida invalida');
+    if (!Array.isArray(p.cosmeticsOwned) ||
+        p.cosmeticsOwned.some(id => !COSMETIC_CATALOG[id]) ||
+        !p.equippedCosmetics ||
+        COSMETIC_TYPES.some(t => {
+          const id = p.equippedCosmetics[t];
+          return id !== null && (!COSMETIC_CATALOG[id] ||
+            COSMETIC_CATALOG[id].type !== t ||
+            !p.cosmeticsOwned.includes(id));
+        }) ||
+        !Array.isArray(p.favorites) ||
+        p.favorites.some(k => !validFavoriteKey(k)))
+      issues.push(p.id + ': cosmetico/favorito invalido');
     if (p.friends.includes(p.id) || p.blocked.includes(p.id))
       issues.push(p.id + ': amigo/bloqueado de si mesmo');
   }
@@ -2492,6 +2652,9 @@ function handleRankMessage(client, msg) {
       }
       if (player.skinsOwned.includes(skin))
         return rankError(client, 'skin_owned', 'Você já tem essa skin.');
+      if (cost.free) { player.skinsOwned.push(skin);
+        player.equippedSkin = skin; saveRankedDb();
+        return sendWallet(client, player, null, { skin }); }
       if (cost.seasonal && !seasonalAvailable())
         return rankError(client, 'skin_seasonal_expired',
           'Essa skin de temporada saiu da loja em 31/01/2027 ' +
@@ -2611,6 +2774,99 @@ function handleRankMessage(client, msg) {
       player.equippedSkin = skin;
       saveRankedDb();
       return sendWallet(client, player);
+    }
+    case 'rank_buy_item': { // v2.12 cosmetico generico (compra ja equipa)
+      const player = requirePlayer(client);
+      if (!player) return;
+      normalizeCosmetics(player);
+      const item = String(msg.item || '');
+      const cat = COSMETIC_CATALOG[item];
+      if (!cat)
+        return rankError(client, 'item_unknown', 'Item desconhecido.');
+      if (player.cosmeticsOwned.includes(item)) {
+        // idempotente: repetir a compra nao debita de novo
+        player.equippedCosmetics[cat.type] = item;
+        saveRankedDb();
+        return sendWallet(client, player, null, {
+          item, duplicate: true, pricePaid: 0,
+          purchase: { item, duplicate: true, pricePaid: 0 } });
+      }
+      const priced = cosmeticPrice(item);
+      if (!priced)
+        return rankError(client, 'item_free',
+          'Esse item já vem com a conta.');
+      if (player[priced.currency] < priced.price)
+        return rankError(client, 'insufficient',
+          priced.currency === 'diamonds'
+            ? 'Diamantes insuficientes para esse item.'
+            : 'Moedas insuficientes para esse item.');
+      player[priced.currency] -= priced.price;
+      player.cosmeticsOwned.push(item);
+      player.equippedCosmetics[cat.type] = item;
+      const today = dayKey();
+      let cashback = 0, firstPurchaseBonus = false;
+      if (player.shopState.lastFirstPurchaseDay !== today) {
+        firstPurchaseBonus = true;
+        cashback = cashbackCoinsFor(priced.currency, priced.price);
+        player.coins += cashback;
+        player.shopState.lastFirstPurchaseDay = today;
+      }
+      rankedDb.shopAudit.push({ type: 'purchase_item',
+        playerId: player.id, item, itemType: cat.type,
+        currency: priced.currency, pricePaid: priced.price,
+        cashbackCoins: cashback, firstPurchaseBonus,
+        day: today, at: Date.now() });
+      saveRankedDb();
+      return sendWallet(client, player, null, {
+        item, currency: priced.currency, pricePaid: priced.price,
+        cashback,
+        purchase: { item, currency: priced.currency,
+          pricePaid: priced.price, cashbackCoins: cashback,
+          firstPurchaseBonus } });
+    }
+    case 'rank_equip_item': { // v2.12 equipar/desequipar (item null)
+      const player = requirePlayer(client);
+      if (!player) return;
+      normalizeCosmetics(player);
+      const type = String(msg.type || '');
+      if (!COSMETIC_TYPES.includes(type))
+        return rankError(client, 'item_unknown', 'Tipo desconhecido.');
+      if (msg.item == null || msg.item === '') {
+        player.equippedCosmetics[type] = COSMETIC_DEFAULTS[type];
+        saveRankedDb();
+        return sendWallet(client, player, null,
+          { item: null, itemType: type });
+      }
+      const item = String(msg.item);
+      const cat = COSMETIC_CATALOG[item];
+      if (!cat || cat.type !== type)
+        return rankError(client, 'item_unknown', 'Item desconhecido.');
+      if (!player.cosmeticsOwned.includes(item))
+        return rankError(client, 'item_not_owned',
+          'Você ainda não tem esse item.');
+      player.equippedCosmetics[type] = item;
+      saveRankedDb();
+      return sendWallet(client, player, null,
+        { item, itemType: type });
+    }
+    case 'rank_toggle_favorite': { // v2.12 favoritos persistentes
+      const player = requirePlayer(client);
+      if (!player) return;
+      normalizeCosmetics(player);
+      const key = String(msg.item || '');
+      if (!validFavoriteKey(key))
+        return rankError(client, 'item_unknown', 'Item desconhecido.');
+      const i = player.favorites.indexOf(key);
+      if (i >= 0) player.favorites.splice(i, 1);
+      else {
+        if (player.favorites.length >= 200)
+          return rankError(client, 'favorites_full',
+            'Limite de favoritos atingido.');
+        player.favorites.push(key);
+      }
+      saveRankedDb();
+      return sendWallet(client, player, null,
+        { favorite: key, favorited: i < 0 });
     }
     case 'rank_friends': { // v2.04
       const player = requirePlayer(client);
@@ -3356,7 +3612,9 @@ server.on('upgrade', (req, socket) => {
       case 'rank_wallet': case 'rank_daily_claim': // v2.04
       case 'rank_mission_claim': case 'rank_buy_skin':
       case 'rank_gift_skin': // v2.11
-      case 'rank_equip_skin': case 'rank_friends':
+      case 'rank_equip_skin': case 'rank_buy_item': // v2.12
+      case 'rank_equip_item': case 'rank_toggle_favorite':
+      case 'rank_friends':
       case 'rank_friend_add': case 'rank_friend_remove':
       case 'rank_block': case 'rank_unblock':
       case 'rank_delete_account':
@@ -3399,6 +3657,10 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   ACHIEVEMENT_SKINS, SKIN_SETS, SEASONAL_SKIN, SEASONAL_ENDS_AT,
   OFFER_SKINS, dailyOffer, priceForSkin, seasonalAvailable,
   cashbackCoinsFor, grantAchievementSkins, shopView,
+  // v2.12 loja reconstruida
+  COSMETIC_CATALOG, COSMETIC_TYPES, COSMETIC_DEFAULTS,
+  cosmeticPrice, validFavoriteKey, normalizeCosmetics,
+  LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   rankedDb: () => rankedDb };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {

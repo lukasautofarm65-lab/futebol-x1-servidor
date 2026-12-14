@@ -165,7 +165,7 @@ async function authSeeded(port, id, token, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name, playerId: id, token,
-           clientVersion: clientVersion == null ? 211 : clientVersion });
+           clientVersion: clientVersion == null ? 212 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -175,7 +175,7 @@ async function authNew(port, name, clientVersion) {
   const c = new Client(port, name);
   await c.connect();
   c.send({ t: 'rank_auth', name,
-           clientVersion: clientVersion == null ? 211 : clientVersion });
+           clientVersion: clientVersion == null ? 212 : clientVersion });
   const ok = await c.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
   if (ok.t !== 'rank_auth_ok') throw new Error('auth nova falhou p/ ' + name + ': ' + JSON.stringify(ok));
   c.auth = ok;
@@ -219,11 +219,11 @@ function unitTests() {
     pa.missions.play === 1 && pa.points === 30);
   const catVals = Object.values(srv.SKIN_CATALOG);
   check('MIN_CLIENT_VERSION=211 e catalogo 31 diamantes+10 ouro+Mestre+conquistas',
-    srv.MIN_CLIENT_VERSION === 211 &&
-    catVals.filter(c => c.diamonds).length === 31 &&
-    catVals.filter(c => c.coins).length === 10 &&
-    srv.SKIN_CATALOG.branco.coins === 300 &&
-    srv.SKIN_CATALOG.listras.coins === 600 &&
+    srv.MIN_CLIENT_VERSION === 212 &&
+    catVals.filter(c => c.diamonds).length === 15 &&
+    catVals.filter(c => c.coins).length === 9 &&
+    srv.SKIN_CATALOG.campo_verde.coins === 200 &&
+    srv.SKIN_CATALOG.grafite_ouro.coins === 900 &&
     srv.SKIN_CATALOG.mestre.master === true);
   check('moderacao: palavroes/leet/separado rejeitados',
     srv.validateRankName('caralho') === null &&
@@ -259,8 +259,8 @@ async function integrationTests() {
     // --- health + /termos ---
     const health = JSON.parse((await httpGet(port, '/health')).body);
     check('health: online e minClientVersion',
-      health.online === 0 && health.minClientVersion === 211 &&
-      health.ranked.minClientVersion === 211, JSON.stringify(health));
+      health.online === 0 && health.minClientVersion === 212 &&
+      health.ranked.minClientVersion === 212, JSON.stringify(health));
     const termos = await httpGet(port, '/termos');
     check('GET /termos 200 com conteudo',
       termos.status === 200 && termos.body.includes('Termos de Uso'));
@@ -273,7 +273,7 @@ async function integrationTests() {
     const mp = mig.auth.profile;
     check('migracao: coins340 diamonds20 skins[neon] equipada neon',
       mp.coins === 340 && mp.diamonds === 20 &&
-      mp.skinsOwned.includes("neon") && mp.skinsOwned.includes("classicoazul") && mp.equippedSkin === 'neon');
+      mp.skinsOwned.includes("arena_azul") && mp.equippedSkin === 'arena_azul');
     check('profile: friendCode=id, online>=1, event null, daily canClaim',
       mp.friendCode === 'p_mig' && mp.online >= 1 && mp.event === null &&
       mp.daily.canClaim === true && mp.daily.streak === 0);
@@ -281,7 +281,7 @@ async function integrationTests() {
       mp.missions.day === todaySP && mp.missions.play === 0 &&
       mp.missions.list.length === 3 &&
       mp.missions.list[0].id === 'play1' && mp.missions.list[2].id === 'goals3');
-    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 211);
+    check('auth_ok traz minClientVersion', mig.auth.minClientVersion === 212);
 
     // --- rank_wallet exige auth ---
     const anon = new Client(port, 'Anon'); await anon.connect(); clients.push(anon);
@@ -331,18 +331,18 @@ async function integrationTests() {
 
     // --- skins: saldo, compra+equipa, erros ---
     const skin = await authNew(port, 'Skinner'); clients.push(skin);
-    let r = await ask(skin, { t: 'rank_buy_skin', skin: 'listras' }, isWalletOrError);
+    let r = await ask(skin, { t: 'rank_buy_skin', skin: 'grafite_ouro' }, isWalletOrError);
     check('comprar listras (600) com 340 = insufficient',
       r.t === 'rank_error' && r.code === 'insufficient');
-    r = await ask(skin, { t: 'rank_buy_skin', skin: 'branco' }, isWalletOrError);
+    r = await ask(skin, { t: 'rank_buy_skin', skin: 'campo_verde' }, isWalletOrError);
     check('comprar branco: debita (oferta se for o dia) + cashback 1a compra e equipa',
       r.t === 'rank_wallet' && r.profile.coins === 340 - r.pricePaid + r.cashback &&
-      r.profile.equippedSkin === 'branco' &&
-      r.profile.skinsOwned.includes('branco'));
-    r = await ask(skin, { t: 'rank_buy_skin', skin: 'branco' }, isWalletOrError);
+      r.profile.equippedSkin === 'campo_verde' &&
+      r.profile.skinsOwned.includes('campo_verde'));
+    r = await ask(skin, { t: 'rank_buy_skin', skin: 'campo_verde' }, isWalletOrError);
     check('comprar de novo = skin_owned',
       r.t === 'rank_error' && r.code === 'skin_owned');
-    r = await ask(skin, { t: 'rank_buy_skin', skin: 'eclipse' }, isWalletOrError);
+    r = await ask(skin, { t: 'rank_buy_skin', skin: 'supernova' }, isWalletOrError);
     check('comprar eclipse (150) com 20 diamonds = insufficient',
       r.t === 'rank_error' && r.code === 'insufficient' &&
       r.profile === undefined);
@@ -352,10 +352,10 @@ async function integrationTests() {
     r = await ask(skin, { t: 'rank_buy_skin', skin: 'inexistente' }, isWalletOrError);
     check('skin fora do catalogo = skin_unknown',
       r.t === 'rank_error' && r.code === 'skin_unknown');
-    r = await ask(skin, { t: 'rank_equip_skin', skin: 'neon' }, isWalletOrError);
+    r = await ask(skin, { t: 'rank_equip_skin', skin: 'arena_azul' }, isWalletOrError);
     check('equipar skin possuida', r.t === 'rank_wallet' &&
-      r.profile.equippedSkin === 'neon');
-    r = await ask(skin, { t: 'rank_equip_skin', skin: 'fogo' }, isWalletOrError);
+      r.profile.equippedSkin === 'arena_azul');
+    r = await ask(skin, { t: 'rank_equip_skin', skin: 'dragao_carmesim' }, isWalletOrError);
     check('equipar nao possuida = skin_not_owned',
       r.t === 'rank_error' && r.code === 'skin_not_owned');
 
