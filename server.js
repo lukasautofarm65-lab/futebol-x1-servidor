@@ -168,7 +168,7 @@ function wsSendRaw(socket, payload, droppable) {
   // memoria crescia sem limite a 60Hz). Estado e pulado; fila
   // absurda derruba a conexao (a graca de reconexao segura).
   const queued = socket.writableLength || 0;
-  if (droppable && queued > 65536) return;
+  if (droppable && queued > 8192) return; // v2.16: estado velho nao enfileira na frente de kick/gol
   if (queued > 1048576) { try { socket.destroy(); } catch (e) {} return; }
   const len = payload.length;
   let head;
@@ -712,14 +712,22 @@ class Match {
   // ate 200px+ quando o chute era ignorado aqui).
   applyKickClaim(side, msg) {
     const p = this.players[side], b = this.ball;
+    // v2.16: rejeicao EXPLICITA + estado imediato. Antes o cliente
+    // que previu o chute so descobria pelo proximo estado e a bola
+    // fantasma voava ate a correcao (sensacao de lag no chute).
+    const reject = () => { const c = this.clients[side];
+      if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
+        ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
+                vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
+      this.broadcastState(); };
     const isPass = msg.power === 350;
-    if (!isPass && msg.power !== 640) return;
+    if (!isPass && msg.power !== 640) return reject();
     const id = msg.id | 0;
     // v1.75: id monotonico e ainda nao resolvido (antes bastava
     // alternar ids p/ chutar a cada 45ms sem apertar)
     const resolved = isPass ? p.passResolved : p.kickResolved;
-    if (id <= resolved || id > resolved + 5) return;
-    if (isPass ? p.passCd > 0 : p.kickCd > 0) return;
+    if (id <= resolved || id > resolved + 5) return reject();
+    if (isPass ? p.passCd > 0 : p.kickCd > 0) return reject();
     // v1.98: claim do outro lado dentro da janela de disputa e
     // recusado E resolvido — sem resolver, o latch do input com
     // o mesmo kp dispararia depois (duplo chute atrasado).
@@ -728,24 +736,24 @@ class Match {
         p.passPresses = Math.max(p.passPresses, id); }
       else { p.kickLatch = 0; p.kickResolved = id;
         p.kickPresses = Math.max(p.kickPresses, id); }
-      return;
+      return reject();
     }
     const bx = Number(msg.bx), by = Number(msg.by);
     const bvx = Number(msg.bvx), bvy = Number(msg.bvy);
     const px = Number(msg.px), py = Number(msg.py);
-    if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return;
+    if (![bx, by, bvx, bvy, px, py].every(Number.isFinite)) return reject();
     // v1.75: forca/direcao coerentes com a formula do offline.
     // Antes passe de 350 podia lancar a bola a 830 em qualquer
     // direcao, teleportar ~170px e ate colocar dentro da rede.
     const effIn = Number(msg.eff);
     const fakeEff = Math.round(msg.power * 0.38);
-    if (effIn !== msg.power && effIn !== fakeEff) return;
+    if (effIn !== msg.power && effIn !== fakeEff) return reject();
     const spd = Math.hypot(bvx, bvy);
     const spdCap = isPass ? 440 : (effIn === fakeEff ? 370 : BALL_MAX);
-    if (spd > spdCap || spd < effIn * 0.45) return;
-    if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return; // alcance offline + folga
-    if (Math.hypot(bx - b.x, by - b.y) > 130) return;  // foto perto da bola oficial
-    if (Math.hypot(px - p.x, py - p.y) > 130) return;  // e do jogador oficial
+    if (spd > spdCap || spd < effIn * 0.45) return reject();
+    if (Math.hypot(bx - px, by - py) > PLAYER_R + BALL_R + 22) return reject(); // alcance offline + folga
+    if (Math.hypot(bx - b.x, by - b.y) > 130) return reject();  // foto perto da bola oficial
+    if (Math.hypot(px - p.x, py - p.y) > 130) return reject();  // e do jogador oficial
     { // direcao esperada pela formula (contato + mira)
       let ax = clamp(Number(msg.ax) || 0, -1, 1), ay = clamp(Number(msg.ay) || 0, -1, 1);
       const am = Math.hypot(ax, ay);
@@ -756,7 +764,7 @@ class Match {
       let mx = fake ? ux * 0.35 + ax * 0.65 : ux * 0.65 + ax * 0.35;
       let my = fake ? uy * 0.35 + ay * 0.65 : uy * 0.65 + ay * 0.35;
       const mm = Math.hypot(mx, my) || 1; mx /= mm; my /= mm;
-      if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80) return;
+      if (spd > 60 && (bvx * mx + bvy * my) / spd < 0.80) return reject();
     }
     // v1.74 NITIDEZ: adota POSICAO + velocidade da foto, avancadas
     // pelo transito de ida estimado (tr, clamp 0-70ms) com o
@@ -780,7 +788,7 @@ class Match {
     }
     nx = clamp(nx, -GOAL_DEPTH + BALL_R, W + GOAL_DEPTH - BALL_R);
     ny = clamp(ny, BALL_R, H - BALL_R);
-    if (Math.hypot(nx - b.x, ny - b.y) > 190) return; // avancada ainda plausivel
+    if (Math.hypot(nx - b.x, ny - b.y) > 190) return reject(); // avancada ainda plausivel
     b.x = nx; b.y = ny; b.vx = nvx; b.vy = nvy;
     // reacao no corpo igual ao offline (o cliente ja reagiu na
     // tela dele; o estado oficial acompanha)
@@ -796,6 +804,7 @@ class Match {
     this.noteKick(side, Date.now()); // v1.98 disputa simultanea
     if (side === this.koSide) this.koActive = false; // v2.02
     this.broadcastKick(side, Math.round(eff));
+    this.broadcastState(); // v2.16: jogadores+ack junto do evento
   }
   broadcastState() {
     const b = this.ball;
@@ -809,6 +818,10 @@ class Match {
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
       players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
                                          vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
+                                         // v2.16: input aplicado p/ o cliente prever o rival
+                                         // com o modelo de velocidade (curva/freio), nao reta
+                                         ix: +(p.input.x||0).toFixed(3), iy: +(p.input.y||0).toFixed(3),
+                                         kh: !!p.input.kh, ph: !!p.input.ph,
                                          ack: p.ack || 0 })),
       score: this.score });
   }
