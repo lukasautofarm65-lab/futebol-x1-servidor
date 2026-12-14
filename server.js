@@ -608,7 +608,18 @@ class Match {
       this.goalEvents.push({ scorer, score: this.score.slice(),
                              tick: this.tick, at: Date.now() }); // v2.02
       const nextKoSide = 1 - scorer; // quem sofreu o gol sai
+      // v2.19: comemoracao equipada do autor do gol vai no evento
+      // (so cosmetico; nao afeta sincronizacao nem resultado)
+      let scorerCelebration = 'celeb_confetes';
+      try {
+        const acc = this.clients[scorer] && this.clients[scorer].accountId;
+        const prof = acc && typeof rankedDb !== 'undefined' ? rankedDb.players[acc] : null;
+        const eq = prof && prof.equippedCosmetics && prof.equippedCosmetics.celebration;
+        if (eq && COSMETIC_CATALOG[eq] && COSMETIC_CATALOG[eq].type === 'celebration')
+          scorerCelebration = eq;
+      } catch (_) {}
       this.broadcast({ t: 'goal', scorer, score: this.score, koSide: nextKoSide,
+                       celebration: scorerCelebration,
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
       if (this.goldenGoal) { this.endMatch('golden_goal'); return; }
       this.resetPositions(nextKoSide);
