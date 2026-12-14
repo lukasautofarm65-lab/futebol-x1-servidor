@@ -56,7 +56,10 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
   `cakto_oauth_falhou`, `cakto_recusou_consulta_ofertas` e
   `cakto_indisponivel`, com `caktoStage`, `caktoStatus` e somente
   código/mensagem sanitizados e truncados da Cakto; a página admin mostra
-  esse diagnóstico.
+  esse diagnóstico. Falhas de OAuth/ofertas/rede e configuração ausente são
+  entregues como HTTP 200 com `ok:false` para o JSON não ser substituído por
+  proxy/CDN em respostas 5xx; senha admin errada continua 401 e rate limit
+  local continua 429.
 - `POST /webhooks/cakto` — webhook assinado da Cakto.
 
 ## Variáveis na Guara

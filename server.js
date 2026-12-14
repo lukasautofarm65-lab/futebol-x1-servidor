@@ -557,7 +557,9 @@ async function diagnoseOffers(cfg, client) {
   if (!cfg.clientSecret) missing.push('CAKTO_CLIENT_SECRET');
   if (!cfg.productId) missing.push('CAKTO_PRODUCT_ID');
   if (missing.length) {
-    return { status: 503, body: { ok: false, reason: 'diagnostico_nao_configurado', missing } };
+    // Diagnóstico admin é um relatório para a página: HTTP 200 + ok:false
+    // evita que proxy/CDN substitua o corpo JSON de respostas 5xx.
+    return { status: 200, body: { ok: false, reason: 'diagnostico_nao_configurado', missing } };
   }
   let result;
   try { result = await client.listOffers(cfg.productId); }
@@ -571,14 +573,14 @@ async function diagnoseOffers(cfg, client) {
       body.caktoStatus = err.caktoStatus;
     }
     if (err && err.caktoError) body.caktoError = err.caktoError;
-    return { status: body.caktoStatus === 429 ? 429 : 502, body };
+    return { status: 200, body };
   }
   if (!result.ok) {
     const body = { ok: false, reason: 'cakto_recusou_consulta_ofertas',
       caktoStage: 'offers', caktoStatus: result.status };
     const caktoError = sanitizeCaktoError(result.data, cfg);
     if (caktoError) body.caktoError = caktoError;
-    return { status: result.status === 429 ? 429 : 502, body };
+    return { status: 200, body };
   }
   const data = result.data || {};
   const rows = Array.isArray(data) ? data
@@ -1014,7 +1016,9 @@ function createServer(cfg = configFromEnv()) {
             return sendJson(res, status, { ok: false, reason: 'rate_limit' }, cfg);
           }
           if (!cfg.intentCreateKey) {
-            status = 503;
+            // Mesmo relatório diagnóstico: 200 + ok:false preserva o JSON
+            // através de proxies que trocam corpos de erro 5xx.
+            status = 200;
             return sendJson(res, status, { ok: false,
               reason: 'admin_nao_configurado',
               missing: ['RECARGA_INTENT_CREATE_KEY'] }, cfg);

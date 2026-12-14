@@ -44,7 +44,11 @@ async function withServer(cfg, fn) {
       ok(!JSON.stringify(health).includes('client-secret'),
         'health não expõe secret');
       const admin = await fetch(base + '/admin/cakto/offers');
-      ok(admin.status === 503, 'diagnóstico admin fechado sem chave admin');
+      const adminBody = await admin.json();
+      ok(admin.status === 200 && adminBody.ok === false &&
+        adminBody.reason === 'admin_nao_configurado' &&
+        adminBody.missing.join(',') === 'RECARGA_INTENT_CREATE_KEY',
+        'diagnóstico admin sem chave responde HTTP 200 ok:false com missing');
     });
 
     const calls = [];
@@ -126,7 +130,7 @@ async function withServer(cfg, fn) {
         });
       });
       const oauthJson = JSON.stringify(oauthDiag.body);
-      ok(oauthDiag.status === 502 &&
+      ok(oauthDiag.status === 200 && oauthDiag.body.ok === false &&
         oauthDiag.body.reason === 'cakto_oauth_falhou' &&
         oauthDiag.body.caktoStage === 'oauth' &&
         oauthDiag.body.caktoStatus === oauthStatus &&
@@ -152,7 +156,9 @@ async function withServer(cfg, fn) {
       [422, { error: { code: 'invalid_product',
         message: 'Produto inválido para consulta',
         secret: 'client-secret-ficticio' } },
-        'invalid_product', 'Produto inválido para consulta']
+        'invalid_product', 'Produto inválido para consulta'],
+      [429, { code: 'rate_limited', message: 'Muitas consultas' },
+        'rate_limited', 'Muitas consultas']
     ];
     for (const [offerStatus, errorData, expectedCode, expectedMessage]
         of offerErrorCases) {
@@ -165,7 +171,7 @@ async function withServer(cfg, fn) {
         return mockResponse(offerStatus, errorData);
       });
       const offerJson = JSON.stringify(offerDiag.body);
-      ok(offerDiag.status === 502 &&
+      ok(offerDiag.status === 200 && offerDiag.body.ok === false &&
         offerDiag.body.reason === 'cakto_recusou_consulta_ofertas' &&
         offerDiag.body.caktoStage === 'offers' &&
         offerDiag.body.caktoStatus === offerStatus &&
@@ -181,7 +187,7 @@ async function withServer(cfg, fn) {
     const oauthNetworkDiag = await diagnoseScenario(async () => {
       throw new Error('rede caiu com client-secret-ficticio');
     });
-    ok(oauthNetworkDiag.status === 502 &&
+    ok(oauthNetworkDiag.status === 200 && oauthNetworkDiag.body.ok === false &&
       oauthNetworkDiag.body.reason === 'cakto_indisponivel' &&
       oauthNetworkDiag.body.caktoStage === 'oauth' &&
       !JSON.stringify(oauthNetworkDiag.body).includes('client-secret-ficticio'),
@@ -193,11 +199,20 @@ async function withServer(cfg, fn) {
       }
       throw new Error('rede caiu com token-ficticio');
     });
-    ok(offersNetworkDiag.status === 502 &&
+    ok(offersNetworkDiag.status === 200 && offersNetworkDiag.body.ok === false &&
       offersNetworkDiag.body.reason === 'cakto_indisponivel' &&
       offersNetworkDiag.body.caktoStage === 'offers' &&
       !JSON.stringify(offersNetworkDiag.body).includes('token-ficticio'),
       'falha de rede nas ofertas vira indisponível sanitizado');
+    const missingConfigDiag = await Server.diagnoseOffers(
+      { ...cfg, clientId: '', clientSecret: '', productId: '' },
+      { listOffers: async () => { throw new Error('não deve consultar'); } });
+    ok(missingConfigDiag.status === 200 &&
+      missingConfigDiag.body.ok === false &&
+      missingConfigDiag.body.reason === 'diagnostico_nao_configurado' &&
+      missingConfigDiag.body.missing.join(',') ===
+        'CAKTO_CLIENT_ID,CAKTO_CLIENT_SECRET,CAKTO_PRODUCT_ID',
+      'diagnóstico sem config responde HTTP 200 ok:false com missing');
     const sanitizedDirect = Server.sanitizeCaktoError({
       code: 'erro seguro',
       detail: 'Falha token=abc123 client_secret=xyz 52998224725 ' +
@@ -308,11 +323,11 @@ async function withServer(cfg, fn) {
         headers: { 'x-recarga-key': 'admin-key-ficticia' }
       });
       const body = await res.json();
-      ok(res.status === 502 &&
+      ok(res.status === 200 && body.ok === false &&
         body.reason === 'cakto_oauth_falhou' &&
         body.caktoStatus === 401 &&
         body.caktoError.code === 'invalid_client',
-        'endpoint admin não confunde OAuth 401 com senha admin incorreta');
+        'endpoint admin entrega diagnóstico HTTP 200 ok:false sem confundir OAuth 401 com senha incorreta');
     });
 
     const corrupt = path.join(tmp, 'corrupt.json');
