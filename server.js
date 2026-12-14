@@ -553,16 +553,10 @@ class Match {
       }
     }
     if (Math.hypot(b.vx, b.vy) < 7) { b.vx = 0; b.vy = 0; }
-    // anti-prensa (igual cliente): bola prensada entre os dois
-    // corpos escapa p/ o lado em vez de travar a disputa
-    const minD = PLAYER_R + BALL_R + 3;
-    if (Math.hypot(b.x - this.players[0].x, b.y - this.players[0].y) < minD &&
-        Math.hypot(b.x - this.players[1].x, b.y - this.players[1].y) < minD &&
-        Math.hypot(b.vx, b.vy) < 140) {
-      this.squeezeT += dt;
-      if (this.squeezeT > 0.3) { this.squeezeT = 0;
-        b.vy = (b.y < H / 2 ? -1 : 1) * 280; b.vx *= 0.3; }
-    } else this.squeezeT = 0;
+    // v2.17: SEM anti-prensa. Era fisica exclusiva do online
+    // (bola prensada escapava sozinha a 280) que o offline nao
+    // tem desde a v1.77 — divergencia pura de sensacao em
+    // disputa colada. Cliente removido junto.
     // v1.76: SEM anti-bola-parada no online. O impulso do
     // offline (2,5s parada -> 170 p/ o centro, portado na
     // v1.75) fazia a bola parada andar SOZINHA: rolava ~140px,
