@@ -102,6 +102,116 @@ async function withServer(cfg, fn) {
       offerCall.options.method === 'GET',
       'diagnóstico consulta ofertas ativas do produto via GET');
 
+    async function diagnoseScenario(fetchImpl) {
+      const scenarioCfg = { ...cfg, offerId: '', fetchImpl };
+      return Server.diagnoseOffers(
+        scenarioCfg, Server.createCaktoClient(scenarioCfg));
+    }
+    const mockResponse = (status, data) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => JSON.stringify(data)
+    });
+    for (const oauthStatus of [400, 401]) {
+      const oauthDiag = await diagnoseScenario(async url => {
+        assert(url.endsWith('/public_api/token/'));
+        return mockResponse(oauthStatus, {
+          error: 'invalid_client',
+          error_description: 'Credencial recusada client-secret-ficticio ' +
+            'Bearer token-que-nao-pode-vazar CPF 529.982.247-25 ' +
+            'maria@example.com ' + 'x'.repeat(400),
+          access_token: 'token-extra-nao-vazar',
+          client_secret: 'client-secret-ficticio',
+          headers: { authorization: 'Bearer token-header-nao-vazar' }
+        });
+      });
+      const oauthJson = JSON.stringify(oauthDiag.body);
+      ok(oauthDiag.status === 502 &&
+        oauthDiag.body.reason === 'cakto_oauth_falhou' &&
+        oauthDiag.body.caktoStage === 'oauth' &&
+        oauthDiag.body.caktoStatus === oauthStatus &&
+        oauthDiag.body.caktoError.code === 'invalid_client' &&
+        oauthDiag.body.caktoError.message.includes('Credencial recusada') &&
+        oauthDiag.body.caktoError.message.length <= 240,
+        'diagnóstico distingue OAuth ' + oauthStatus + ' com código/mensagem');
+      ok(!oauthJson.includes('client-secret-ficticio') &&
+        !oauthJson.includes('token-que-nao-pode-vazar') &&
+        !oauthJson.includes('token-extra-nao-vazar') &&
+        !oauthJson.includes('token-header-nao-vazar') &&
+        !oauthJson.includes('529.982.247-25') &&
+        !oauthJson.includes('52998224725') &&
+        !oauthJson.includes('maria@example.com'),
+        'erro OAuth sanitiza secret/token/CPF/e-mail e trunca mensagem');
+    }
+
+    const offerErrorCases = [
+      [403, { detail: 'Sem permissão para ofertas admin-key-ficticia' },
+        null, 'Sem permissão para ofertas'],
+      [404, { code: 'product_not_found', message: 'Produto não encontrado' },
+        'product_not_found', 'Produto não encontrado'],
+      [422, { error: { code: 'invalid_product',
+        message: 'Produto inválido para consulta',
+        secret: 'client-secret-ficticio' } },
+        'invalid_product', 'Produto inválido para consulta']
+    ];
+    for (const [offerStatus, errorData, expectedCode, expectedMessage]
+        of offerErrorCases) {
+      const offerDiag = await diagnoseScenario(async url => {
+        if (url.endsWith('/public_api/token/')) {
+          return mockResponse(200, {
+            access_token: 'token-ficticio', expires_in: 36000 });
+        }
+        assert(url.includes('/public_api/offers/?'));
+        return mockResponse(offerStatus, errorData);
+      });
+      const offerJson = JSON.stringify(offerDiag.body);
+      ok(offerDiag.status === 502 &&
+        offerDiag.body.reason === 'cakto_recusou_consulta_ofertas' &&
+        offerDiag.body.caktoStage === 'offers' &&
+        offerDiag.body.caktoStatus === offerStatus &&
+        offerDiag.body.caktoError.code === expectedCode &&
+        offerDiag.body.caktoError.message.includes(expectedMessage),
+        'diagnóstico distingue ofertas ' + offerStatus + ' com código/mensagem');
+      ok(!offerJson.includes('client-secret-ficticio') &&
+        !offerJson.includes('admin-key-ficticia') &&
+        !offerJson.includes('token-ficticio'),
+        'erro de ofertas ' + offerStatus + ' não vaza secret/senha/token');
+    }
+
+    const oauthNetworkDiag = await diagnoseScenario(async () => {
+      throw new Error('rede caiu com client-secret-ficticio');
+    });
+    ok(oauthNetworkDiag.status === 502 &&
+      oauthNetworkDiag.body.reason === 'cakto_indisponivel' &&
+      oauthNetworkDiag.body.caktoStage === 'oauth' &&
+      !JSON.stringify(oauthNetworkDiag.body).includes('client-secret-ficticio'),
+      'falha de rede no OAuth vira indisponível sanitizado');
+    const offersNetworkDiag = await diagnoseScenario(async url => {
+      if (url.endsWith('/public_api/token/')) {
+        return mockResponse(200, {
+          access_token: 'token-ficticio', expires_in: 36000 });
+      }
+      throw new Error('rede caiu com token-ficticio');
+    });
+    ok(offersNetworkDiag.status === 502 &&
+      offersNetworkDiag.body.reason === 'cakto_indisponivel' &&
+      offersNetworkDiag.body.caktoStage === 'offers' &&
+      !JSON.stringify(offersNetworkDiag.body).includes('token-ficticio'),
+      'falha de rede nas ofertas vira indisponível sanitizado');
+    const sanitizedDirect = Server.sanitizeCaktoError({
+      code: 'erro seguro',
+      detail: 'Falha token=abc123 client_secret=xyz 52998224725 ' +
+        'a'.repeat(300),
+      arbitrary: 'nao-capturar'
+    }, cfg);
+    ok(sanitizedDirect.code === null &&
+      sanitizedDirect.message.length <= 240 &&
+      !JSON.stringify(sanitizedDirect).includes('abc123') &&
+      !JSON.stringify(sanitizedDirect).includes('xyz') &&
+      !JSON.stringify(sanitizedDirect).includes('52998224725') &&
+      !JSON.stringify(sanitizedDirect).includes('nao-capturar'),
+      'sanitização captura só campos seguros e redige/trunca valores');
+
     cfg.offerId = 'offer-main';
     const logs = [];
     cfg.logger = entry => logs.push(entry);
@@ -132,8 +242,14 @@ async function withServer(cfg, fn) {
         page.includes("fetch('/admin/cakto/offers'") &&
         page.includes("'x-recarga-key': key") &&
         page.includes('recommendedOfferId') &&
-        page.includes('Copiar offer ID'),
-        'página admin busca oferta com senha sem expor formulário inseguro');
+        page.includes('Copiar offer ID') &&
+        page.includes("data.reason === 'nao_autorizado'") &&
+        page.includes("'Motivo: ' + data.reason") &&
+        page.includes("'Etapa Cakto: ' + data.caktoStage") &&
+        page.includes("'Status Cakto: ' + data.caktoStatus") &&
+        page.includes("'Código Cakto: ' + caktoError.code") &&
+        page.includes("'Mensagem Cakto: ' + caktoError.message"),
+        'página admin busca oferta e exibe diagnóstico sanitizado');
       ok(pageRes.headers.get('cache-control').includes('no-store') &&
         pageRes.headers.get('content-security-policy').includes("default-src 'none'") &&
         pageRes.headers.get('content-security-policy').includes("connect-src 'self'") &&
@@ -176,6 +292,27 @@ async function withServer(cfg, fn) {
         !JSON.stringify(logs).includes('cb_http1234567') &&
         !JSON.stringify(logs).includes('admin-key-ficticia'),
         'logs sanitizados sem CPF/secret/callback/chave admin');
+    });
+
+    const oauthFailCfg = {
+      ...cfg,
+      storeFile: path.join(tmp, 'oauth-fail-store.json'),
+      logger: () => {},
+      fetchImpl: async () => mockResponse(401, {
+        error: 'invalid_client',
+        error_description: 'Client authentication failed'
+      })
+    };
+    await withServer(oauthFailCfg, async base => {
+      const res = await fetch(base + '/admin/cakto/offers', {
+        headers: { 'x-recarga-key': 'admin-key-ficticia' }
+      });
+      const body = await res.json();
+      ok(res.status === 502 &&
+        body.reason === 'cakto_oauth_falhou' &&
+        body.caktoStatus === 401 &&
+        body.caktoError.code === 'invalid_client',
+        'endpoint admin não confunde OAuth 401 com senha admin incorreta');
     });
 
     const corrupt = path.join(tmp, 'corrupt.json');

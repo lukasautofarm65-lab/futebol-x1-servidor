@@ -52,7 +52,11 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
   senha no chat. A senha não é salva em `localStorage`/`sessionStorage`.
 - `GET /admin/cakto/offers` — diagnóstico protegido para descobrir o
   offer ID; exige `x-recarga-key` igual a `RECARGA_INTENT_CREATE_KEY`.
-  Não gera cobrança e não expõe secret/token.
+  Não gera cobrança e não expõe secret/token. Em falha, distingue
+  `cakto_oauth_falhou`, `cakto_recusou_consulta_ofertas` e
+  `cakto_indisponivel`, com `caktoStage`, `caktoStatus` e somente
+  código/mensagem sanitizados e truncados da Cakto; a página admin mostra
+  esse diagnóstico.
 - `POST /webhooks/cakto` — webhook assinado da Cakto.
 
 ## Variáveis na Guara
@@ -192,6 +196,8 @@ npm test
 ```
 
 Cobrem health incompleto/completo fictício, diagnóstico de ofertas com
-mock, autenticação admin, trava opcional de criação, cobrança Pix
-mockada, polling sem crédito, CORS configurado, logs sanitizados, store
-corrompido/persistente e ausência de secret nas respostas.
+mock (OAuth 400/401, ofertas 403/404/422, indisponibilidade e
+sanitização/truncamento de erro), autenticação admin, trava opcional de
+criação, cobrança Pix mockada, polling sem crédito, CORS configurado,
+logs sanitizados, store corrompido/persistente e ausência de secret nas
+respostas.

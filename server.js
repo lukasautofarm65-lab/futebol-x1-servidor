@@ -378,6 +378,62 @@ function missingPaymentConfig(cfg) {
   if (!cfg.webhookSecret) missing.push('CAKTO_WEBHOOK_SECRET');
   return missing;
 }
+function safeCaktoErrorText(value, cfg, maxLength) {
+  if (Array.isArray(value)) {
+    value = value.filter(v => typeof v === 'string' || typeof v === 'number')
+      .slice(0, 3).join('; ');
+  }
+  if (value == null || typeof value === 'object') return null;
+  let text = String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const knownSecrets = [cfg && cfg.clientSecret, cfg && cfg.clientId,
+    cfg && cfg.webhookSecret, cfg && cfg.intentCreateKey]
+    .filter(v => typeof v === 'string' && v.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of knownSecrets) text = text.split(secret).join('[redigido]');
+  text = text
+    .replace(/https?:\/\/[^\s?]+(?:\?[^\s]*)?/gi, '[url]')
+    .replace(/\bBearer\s+[^\s,;}"']+/gi, 'Bearer [redigido]')
+    .replace(/\b(access_token|refresh_token|client_secret|client_id|authorization|x-recarga-key|password|senha|secret|token)(\s*[:=]\s*)[^\s,;}"']+/gi,
+      '$1$2[redigido]')
+    .replace(/\b\d{3}[.\s]\d{3}[.\s]\d{3}[-\s]\d{2}\b/g, '[cpf]')
+    .replace(/\b\d{11}\b/g, '[cpf]')
+    .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, '[email]')
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[redigido]')
+    .trim();
+  if (!text) return null;
+  return text.length > maxLength ? text.slice(0, maxLength - 1) + '…' : text;
+}
+function sanitizeCaktoError(data, cfg) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const nested = data.error && typeof data.error === 'object' &&
+    !Array.isArray(data.error) ? data.error : {};
+  let code = safeCaktoErrorText(
+    data.code ?? nested.code ??
+      (typeof data.error === 'string' ? data.error : null), cfg, 80);
+  let message = safeCaktoErrorText(
+    data.error_description ?? data.detail ?? data.message ??
+      nested.error_description ?? nested.detail ?? nested.message, cfg, 240);
+  if (code && !/^[A-Za-z0-9_.:-]+$/.test(code)) {
+    if (!message) message = safeCaktoErrorText(code, cfg, 240);
+    code = null;
+  }
+  if (message && code && message === code) message = null;
+  if (!code && !message) return null;
+  return { code: code || null, message: message || null };
+}
+function caktoDiagnosticError(reason, stage, result, cfg) {
+  const err = new Error(reason);
+  err.reason = reason;
+  err.stage = stage;
+  if (result && Number.isInteger(result.status)) {
+    err.caktoStatus = result.status;
+    err.status = result.status;
+    err.caktoError = sanitizeCaktoError(result.data, cfg);
+  }
+  return err;
+}
 function createCaktoClient(cfg) {
   let cachedToken = null;
   let cachedUntil = 0;
@@ -410,15 +466,18 @@ function createCaktoClient(cfg) {
         client_secret: cfg.clientSecret,
         scope: cfg.oauthScopes || 'payments write read products offers orders'
       });
-      const result = await request(cfg.apiBaseUrl + '/public_api/token/', {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: body.toString()
-      });
+      let result;
+      try {
+        result = await request(cfg.apiBaseUrl + '/public_api/token/', {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: body.toString()
+        });
+      } catch (_) {
+        throw caktoDiagnosticError('cakto_indisponivel', 'oauth');
+      }
       if (!result.ok || !result.data.access_token) {
-        const err = new Error('cakto_oauth_falhou');
-        err.status = result.status;
-        throw err;
+        throw caktoDiagnosticError('cakto_oauth_falhou', 'oauth', result, cfg);
       }
       cachedToken = result.data.access_token;
       const expiresIn = Math.max(60, Number(result.data.expires_in || 36000));
@@ -458,10 +517,14 @@ function createCaktoClient(cfg) {
     const qs = new URLSearchParams({
       product: String(productId), status: 'active', limit: '100', page: '1'
     });
-    return request(cfg.apiBaseUrl + '/public_api/offers/?' + qs.toString(), {
-      method: 'GET',
-      headers: { authorization: 'Bearer ' + tokenValue }
-    });
+    try {
+      return await request(cfg.apiBaseUrl + '/public_api/offers/?' + qs.toString(), {
+        method: 'GET',
+        headers: { authorization: 'Bearer ' + tokenValue }
+      });
+    } catch (_) {
+      throw caktoDiagnosticError('cakto_indisponivel', 'offers');
+    }
   }
   async function getOrder(orderId) {
     const tokenValue = await accessToken();
@@ -498,11 +561,24 @@ async function diagnoseOffers(cfg, client) {
   }
   let result;
   try { result = await client.listOffers(cfg.productId); }
-  catch (_) { return { status: 502, body: { ok: false, reason: 'cakto_indisponivel' } }; }
+  catch (err) {
+    const reason = err && (err.reason === 'cakto_oauth_falhou' ||
+      err.reason === 'cakto_indisponivel') ? err.reason : 'cakto_indisponivel';
+    const body = { ok: false, reason,
+      caktoStage: err && (err.stage === 'oauth' || err.stage === 'offers')
+        ? err.stage : 'offers' };
+    if (err && Number.isInteger(err.caktoStatus)) {
+      body.caktoStatus = err.caktoStatus;
+    }
+    if (err && err.caktoError) body.caktoError = err.caktoError;
+    return { status: body.caktoStatus === 429 ? 429 : 502, body };
+  }
   if (!result.ok) {
-    return { status: result.status === 429 ? 429 : 502,
-      body: { ok: false, reason: 'cakto_recusou_consulta_ofertas',
-        caktoStatus: result.status } };
+    const body = { ok: false, reason: 'cakto_recusou_consulta_ofertas',
+      caktoStage: 'offers', caktoStatus: result.status };
+    const caktoError = sanitizeCaktoError(result.data, cfg);
+    if (caktoError) body.caktoError = caktoError;
+    return { status: result.status === 429 ? 429 : 502, body };
   }
   const data = result.data || {};
   const rows = Array.isArray(data) ? data
@@ -692,7 +768,8 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
     background: #087bff; color: #fff; font-size: 16px; font-weight: 800; cursor: pointer; }
   button:disabled { opacity: .55; cursor: wait; }
   #copy { background: #f5b832; color: #171106; }
-  #status { min-height: 24px; font-weight: 700; }
+  #status { min-height: 24px; font-weight: 700; white-space: pre-line;
+    overflow-wrap: anywhere; }
   #result { display: none; margin-top: 24px; padding: 18px; border: 1px solid #35527a;
     border-radius: 14px; background: #0b1b33; }
   pre { overflow: auto; padding: 14px; border-radius: 10px; background: #050d1a;
@@ -751,9 +828,23 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
       });
       var data = await response.json().catch(function () { return {}; });
       if (!response.ok || !data.ok) {
-        status.textContent = response.status === 401
-          ? 'Senha admin incorreta. Confira a senha colocada na Guara.'
-          : 'Não consegui buscar as ofertas agora. Tente novamente.';
+        if (response.status === 401 && data.reason === 'nao_autorizado') {
+          status.textContent = 'Senha admin incorreta. Confira a senha colocada na Guara.';
+        } else {
+          var lines = ['Não consegui buscar as ofertas agora.'];
+          if (data.reason) lines.push('Motivo: ' + data.reason);
+          if (data.caktoStage) lines.push('Etapa Cakto: ' + data.caktoStage);
+          if (data.caktoStatus) lines.push('Status Cakto: ' + data.caktoStatus);
+          var caktoError = data.caktoError || {};
+          if (caktoError.code) lines.push('Código Cakto: ' + caktoError.code);
+          if (caktoError.message) {
+            lines.push('Mensagem Cakto: ' + caktoError.message);
+          }
+          if (Array.isArray(data.missing) && data.missing.length) {
+            lines.push('Faltando: ' + data.missing.join(', '));
+          }
+          status.textContent = lines.join('\\n');
+        }
         return;
       }
       offerInput.value = data.recommendedOfferId || '';
@@ -1011,5 +1102,5 @@ module.exports = { PACKAGE, configFromEnv, emptyStore, loadStore, saveStore,
   storeStatus, createIntent, registerClientIntent,
   processWebhook, reconcileOrphanWebhooks, validCallbackToken, validatePayer,
   missingPaymentConfig, createCaktoClient, createCharge, diagnoseOffers,
-  sanitizeOffer, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
+  sanitizeOffer, sanitizeCaktoError, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
   verifySignature, balanceFor, checkoutUrl, createServer };
