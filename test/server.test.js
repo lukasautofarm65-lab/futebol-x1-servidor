@@ -85,7 +85,8 @@ async function withServer(cfg, fn) {
       }
       if (url.endsWith('/public_api/payments/')) {
         return { ok: true, status: 201, text: async () => JSON.stringify({
-          id: 'order-1', status: 'waiting_payment', amount: '10.00',
+          id: 'order-1', status: 'waiting_payment', amount: '10.99',
+          baseAmount: '10.00',
           product: { id: 'prod1' }, offer: { id: 'offer-main', price: 10 },
           pix: { qrCode: pixText,
             expirationDate: new Date(Date.now() + 900000).toISOString() } }) };
@@ -307,8 +308,12 @@ async function withServer(cfg, fn) {
         body: JSON.stringify(body)
       });
       const created = await createdRes.json();
-      ok(createdRes.status === 201 && created.charge.pixQrCode === pixText,
-        'charge mockada gera Pix aguardando confirmação');
+      ok(createdRes.status === 201 && created.charge.pixQrCode === pixText &&
+        created.charge.amountCents === 1000 &&
+        created.charge.finalAmountCents === 1099 &&
+        created.charge.baseAmountCents === 1000 &&
+        created.charge.offerPriceCents === 1000,
+        'charge aceita total 1099 com base/oferta 1000 e registra final separado');
       const status = await fetch(base + '/recarga/status/cb_http1234567')
         .then(r => r.json());
       ok(status.status === 'pending' && status.balance === 0,
@@ -392,6 +397,9 @@ async function withServer(cfg, fn) {
       invalidCharge.body.caktoValidation.hasOrderId === true &&
       invalidCharge.body.caktoValidation.hasQrCode === false &&
       invalidCharge.body.caktoValidation.amountCents === 1000 &&
+      invalidCharge.body.caktoValidation.baseAmountCents === null &&
+      invalidCharge.body.caktoValidation.offerPriceCents === 1000 &&
+      invalidCharge.body.caktoValidation.packageAmountCents === 1000 &&
       invalidCharge.body.caktoValidation.returnedStatus === 'waiting_payment' &&
       invalidCharge.body.caktoValidation.productIdPresent === true &&
       invalidCharge.body.caktoValidation.productIdMatch === false &&
@@ -403,6 +411,44 @@ async function withServer(cfg, fn) {
         'expirationDate,secretValue' &&
       !/Maria Silva|maria@example|order-sem-qr|produto-diferente|oferta-diferente|2026-12-14T23:59:59Z|cb_fail|device-fingerprint|client-secret|webhook-secret|admin-key|token-que/.test(JSON.stringify(invalidCharge.body)),
       'resposta Cakto inválida traz detalhe seguro de validação sem valores sensíveis');
+    const amounts = Server.caktoAmounts({ amount: '10.99',
+      baseAmount: '10.00', offer: { price: 10 } });
+    ok(amounts.amountCents === 1099 && amounts.baseAmountCents === 1000 &&
+      amounts.offerPriceCents === 1000 &&
+      amounts.packageAmountCents === 1000,
+      'amounts prioriza base/oferta e preserva total final com taxa');
+    const webhookStore = Server.emptyStore();
+    const webhookIntent = Server.createIntent(webhookStore, 'jogador-webhook', {
+      callbackToken: 'cb_webhook_amount_123', intentId: 'intent_webhook_amount'
+    });
+    const webhookResult = Server.processWebhook(webhookStore, {
+      event: 'purchase_approved', secret: 'webhook-secret-ficticio',
+      data: { id: 'order-webhook-amount', status: 'paid', amount: '10.99',
+        baseAmount: '10.00', callback: 'cb_webhook_amount_123',
+        product: { id: 'prod1' }, offer: { id: 'offer-main', price: 10 } }
+    }, cfg);
+    ok(webhookResult.status === 200 && webhookIntent.status === 'approved' &&
+      webhookIntent.caktoAmountCents === 1099 &&
+      webhookIntent.caktoBaseAmountCents === 1000 &&
+      webhookIntent.caktoOfferPriceCents === 1000,
+      'webhook aprova total 1099 quando base/oferta são 1000');
+    const invalidAmountCharge = await chargeFailureScenario(async url => {
+      if (url.endsWith('/public_api/token/')) {
+        return mockResponse(200, { access_token: 'token-ficticio' });
+      }
+      return mockResponse(201, { id: 'order-valor-1099',
+        status: 'waiting_payment', amount: '10.99', baseAmount: '10.99',
+        product: { id: 'prod1' }, offer: { id: 'offer-main', price: '10.99' },
+        pix: { qrCode: pixText,
+          expirationDate: '2026-12-14T23:59:59Z' } });
+    }, 'amount1099');
+    ok(invalidAmountCharge.status === 200 &&
+      invalidAmountCharge.body.reason === 'cakto_resposta_invalida' &&
+      invalidAmountCharge.body.caktoValidation.amountCents === 1099 &&
+      invalidAmountCharge.body.caktoValidation.baseAmountCents === 1099 &&
+      invalidAmountCharge.body.caktoValidation.offerPriceCents === 1099 &&
+      invalidAmountCharge.body.caktoValidation.packageAmountCents === 1099,
+      'diagnóstico mostra final/base/oferta quando base também é 1099');
     const corsFailCfg = { ...cfg, logger: () => {},
       storeFile: path.join(tmp, 'charge-cors-fail.json'),
       fetchImpl: async url => {

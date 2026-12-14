@@ -94,9 +94,27 @@ function verifySignature(rawBody, headers, secret, nowSeconds = Math.floor(Date.
     .update(String(ts) + '.' + rawBody).digest('hex');
   return timingSafeEqual(sig, expected) ? { ok: true } : { ok: false, reason: 'assinatura_invalida' };
 }
+function moneyCents(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n * 100) : null;
+}
+function caktoAmounts(data) {
+  const response = data && typeof data === 'object' ? data : {};
+  const amountCents = moneyCents(response.amount);
+  const baseAmountCents = moneyCents(response.baseAmount);
+  const offerPriceCents = moneyCents(response.offer && response.offer.price);
+  return {
+    // amount é o total final e pode incluir taxa repassada ao comprador.
+    // O pacote é conferido pelo valor-base/oferta; sem eles, usa amount.
+    amountCents,
+    baseAmountCents,
+    offerPriceCents,
+    packageAmountCents: baseAmountCents ?? offerPriceCents ?? amountCents
+  };
+}
 function amountCents(data) {
-  const v = data.amount ?? data.baseAmount ?? (data.offer && data.offer.price);
-  return isFinite(+v) ? Math.round(+v * 100) : null;
+  return caktoAmounts(data).packageAmountCents;
 }
 function appendLedger(store, entry) {
   if (store.ledger.some(e => e.key === entry.key)) return false;
@@ -128,7 +146,9 @@ function createIntent(store, playerId, opts = {}) {
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     checkoutOpenedAt: opts.checkoutOpenedAt || null, orderId: null,
     chargeStatus: 'not_created', pixQrCode: null, pixExpiresAt: null,
-    chargeCreatedAt: null, payerHash: null, idempotencyKey: null
+    chargeCreatedAt: null, payerHash: null, idempotencyKey: null,
+    caktoAmountCents: null, caktoBaseAmountCents: null,
+    caktoOfferPriceCents: null
   };
   intent.idempotencyKey = intent.id;
   if (store.intents.some(i => i.id === intent.id)) {
@@ -215,7 +235,8 @@ function validateWebhook(store, payload, cfg, allowOrphan) {
   if (!intent && !allowOrphan) {
     return { error: { status: 404, body: { ok: false, reason: 'callback_nao_encontrado' } } };
   }
-  return { event, data, kind, callback, intent, orderId: String(data.id || '') };
+  return { event, data, kind, callback, intent,
+    orderId: String(data.id || ''), amounts: caktoAmounts(data) };
 }
 function rememberProcessedOrder(store, orderId, event, intentId, result) {
   if (!orderId) return;
@@ -227,6 +248,11 @@ function rememberProcessedOrder(store, orderId, event, intentId, result) {
 }
 function applyValidatedWebhook(store, v) {
   const { event, kind, intent, orderId } = v;
+  if (v.amounts) {
+    intent.caktoAmountCents = v.amounts.amountCents;
+    intent.caktoBaseAmountCents = v.amounts.baseAmountCents;
+    intent.caktoOfferPriceCents = v.amounts.offerPriceCents;
+  }
   if (kind === 'approved') {
     if (intent.status === 'approved') {
       const sameOrder = !orderId || !intent.orderId || orderId === intent.orderId;
@@ -610,7 +636,11 @@ function publicCharge(intent, duplicate) {
     callbackToken: intent.callbackToken, status: intent.status,
     charge: {
       orderId: intent.orderId, status: intent.chargeStatus,
-      amountCents: intent.priceCents, diamonds: intent.diamonds,
+      amountCents: intent.priceCents,
+      finalAmountCents: intent.caktoAmountCents ?? intent.priceCents,
+      baseAmountCents: intent.caktoBaseAmountCents ?? null,
+      offerPriceCents: intent.caktoOfferPriceCents ?? null,
+      diamonds: intent.diamonds,
       pixQrCode: intent.pixQrCode, pixExpiresAt: intent.pixExpiresAt
     }
   };
@@ -642,7 +672,10 @@ function caktoValidationDetail(data, cfg, extracted) {
   return {
     hasOrderId: !!extracted.orderId,
     hasQrCode: !!extracted.qrCode,
-    amountCents: amountCents(response),
+    amountCents: caktoAmounts(response).amountCents,
+    baseAmountCents: caktoAmounts(response).baseAmountCents,
+    offerPriceCents: caktoAmounts(response).offerPriceCents,
+    packageAmountCents: caktoAmounts(response).packageAmountCents,
     returnedStatus: typeof response.status === 'string' &&
       /^[A-Za-z0-9_.-]{1,64}$/.test(response.status)
       ? response.status : null,
@@ -745,7 +778,7 @@ async function createCharge(store, body, cfg, client) {
     const offerId = String((data.offer && data.offer.id) || data.offerId || '');
     const validation = caktoValidationDetail(data, cfg,
       { orderId, qrCode, productId, offerId });
-    if (!orderId || !qrCode || validation.amountCents !== PACKAGE.priceCents ||
+    if (!orderId || !qrCode || validation.packageAmountCents !== PACKAGE.priceCents ||
         (cfg.productId && productId && productId !== String(cfg.productId)) ||
         (cfg.offerId && offerId && offerId !== String(cfg.offerId)) ||
         !['waiting_payment', 'pending'].includes(String(data.status))) {
@@ -754,6 +787,9 @@ async function createCharge(store, body, cfg, client) {
         validation);
     }
     intent.orderId = orderId;
+    intent.caktoAmountCents = validation.amountCents;
+    intent.caktoBaseAmountCents = validation.baseAmountCents;
+    intent.caktoOfferPriceCents = validation.offerPriceCents;
     intent.pixQrCode = qrCode;
     intent.pixExpiresAt = expiresAt;
     intent.chargeStatus = 'waiting_payment';
@@ -1172,4 +1208,4 @@ module.exports = { PACKAGE, configFromEnv, emptyStore, loadStore, saveStore,
   processWebhook, reconcileOrphanWebhooks, validCallbackToken, validatePayer,
   missingPaymentConfig, createCaktoClient, createCharge, diagnoseOffers,
   sanitizeOffer, sanitizeCaktoError, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
-  verifySignature, balanceFor, checkoutUrl, createServer };
+  verifySignature, caktoAmounts, balanceFor, checkoutUrl, createServer };

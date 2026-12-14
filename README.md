@@ -217,3 +217,5 @@ sanitização/truncamento de erro), autenticação admin, trava opcional de
 criação, cobrança Pix mockada, polling sem crédito, CORS configurado,
 logs sanitizados, store corrompido/persistente e ausência de secret nas
 respostas.
+
+- Valor Cakto: `amount` é total final e pode incluir taxa (ex.: 1099); validação do pacote prioriza `baseAmount`/`offer.price` (1000) e registra final/base/oferta separadamente.
