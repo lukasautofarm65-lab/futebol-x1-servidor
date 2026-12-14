@@ -83,6 +83,18 @@
 // skin de diamantes p/ amigo (rank_gift_skin, idempotente
 // por reqId) e conjuntos/titulos cosmeticos em profile.shop.
 // MIN_CLIENT_VERSION=211 p/ fila (auth antigo segue ok).
+// v2.27 PERFORMANCE (sem mudar fisica/autoridade/ranked/sync/
+// protocolo): broadcastRooms coalescido (max 1/300ms, hello
+// direto, disconnect sem sala nao broadcast), frame WS montado
+// 1x por broadcast, snapshot corretivo do kick_reject max
+// ~10/s por partida (kick_reject imediato), save cosmetico em
+// fila assincrona serializada coalescida em 1s (critico segue
+// sincrono: pending/apply do resultado, credenciais, exclusao;
+// flush no SIGTERM e na desconexao; .bak rotaciona max 1x/min),
+// heartbeat (ping WS do servidor ~20s, terminate apos 75s sem
+// sinal -> graca de reconexao existente), constantes hoisted,
+// paginas HTTP pre-montadas, /health cacheado 1s e cache de
+// sortedPlayers invalidado em pontos/nome/stats.
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -113,6 +125,20 @@ const BALL_ROLL = 30, BALL_DRAG_LIN = 0.68, BALL_DRAG_QUAD = 0.00034;
 const WALL_REST = 0.88, POST_REST = 0.72, POST_R = 8, NET_REST = 0.10;
 const PLAYER_MASS = 2.7, BALL_MASS = 1.0, GOAL_BACK_INSET = Math.round(GOAL * 0.07);
 const SIDE_ESC = 75, BACK_ESC = 105; // grama de escape (cliente v1.49)
+// v2.27: constantes hoisted (mesmos valores/ordem de antes;
+// clampPlayer/ballWalls/clampBallInside rodam 60Hz x sub-passos
+// e nao alocam mais arrays nem recalculam limites por chamada)
+const GY0 = H / 2 - GOAL / 2, GY1 = H / 2 + GOAL / 2;
+const CLAMP_X_MIN = -BACK_ESC + PLAYER_R, CLAMP_X_MAX = W + BACK_ESC - PLAYER_R;
+const CLAMP_Y_MIN = -SIDE_ESC + PLAYER_R, CLAMP_Y_MAX = H + SIDE_ESC - PLAYER_R;
+const POST_MIN_D = PLAYER_R + POST_R;
+const POST_POINTS = [[0, GY0], [0, GY1], [W, GY0], [W, GY1]]; // ordem gx->gy de antes
+const NET_SEGS = [0, 1].map(side => {
+  const dir = side ? 1 : -1, mx = side ? W : 0, bx = mx + dir * GOAL_DEPTH;
+  return [[mx, GY0, bx, GY0 + GOAL_BACK_INSET],
+          [mx, GY1, bx, GY1 - GOAL_BACK_INSET],
+          [bx, GY0 + GOAL_BACK_INSET, bx, GY1 - GOAL_BACK_INSET]];
+});
 // v1.69: mesmos limites do cliente — antes o servidor prendia o
 // centro em -60..W+60 e a predicao local ia ate a mureta real,
 // gerando erro/correcao nas bordas (sensacao de lag)
@@ -126,13 +152,12 @@ function clampPlayer(p) {
   // poste o resultado final divergia da predicao local). A
   // barreira de saida de bola do cliente e offline-only e
   // NAO entra aqui.
-  const xMin = -BACK_ESC + PLAYER_R, xMax = W + BACK_ESC - PLAYER_R;
-  if (p.x < xMin) { p.x = xMin; if (p.vx < 0) p.vx = 0; }
-  if (p.x > xMax) { p.x = xMax; if (p.vx > 0) p.vx = 0; }
-  const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
-  for (const gx of [0, W]) for (const gy of [gy0, gy1]) {
+  if (p.x < CLAMP_X_MIN) { p.x = CLAMP_X_MIN; if (p.vx < 0) p.vx = 0; }
+  if (p.x > CLAMP_X_MAX) { p.x = CLAMP_X_MAX; if (p.vx > 0) p.vx = 0; }
+  for (const post of POST_POINTS) {
+    const gx = post[0], gy = post[1];
     let dx = p.x - gx, dy = p.y - gy;
-    const d = Math.hypot(dx, dy), min = PLAYER_R + POST_R;
+    const d = Math.hypot(dx, dy), min = POST_MIN_D;
     if (d < min) {
       if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
       p.x = gx + dx * min; p.y = gy + dy * min;
@@ -140,9 +165,8 @@ function clampPlayer(p) {
       if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
     }
   }
-  const yMin = -SIDE_ESC + PLAYER_R, yMax = H + SIDE_ESC - PLAYER_R;
-  if (p.y < yMin) { p.y = yMin; if (p.vy < 0) p.vy = 0; }
-  if (p.y > yMax) { p.y = yMax; if (p.vy > 0) p.vy = 0; }
+  if (p.y < CLAMP_Y_MIN) { p.y = CLAMP_Y_MIN; if (p.vy < 0) p.vy = 0; }
+  if (p.y > CLAMP_Y_MAX) { p.y = CLAMP_Y_MAX; if (p.vy > 0) p.vy = 0; }
 }
 const restByImpact = (imp, soft, hard, full) => {
   const t = clamp(imp / full, 0, 1); return soft + (hard - soft) * t * t * (3 - 2 * t); };
@@ -161,7 +185,19 @@ function wsAccept(req, socket) {
   return socket;
 }
 function wsSend(socket, obj) { wsSendRaw(socket, Buffer.from(JSON.stringify(obj))); }
-function wsSendRaw(socket, payload, droppable) {
+// v2.27: frame montado UMA vez e reutilizado p/ todos os
+// destinatarios do broadcast (antes Buffer.concat por cliente).
+function wsFrame(payload) {
+  const len = payload.length;
+  let head;
+  if (len < 126) { head = Buffer.alloc(2); head[1] = len; }
+  else if (len < 65536) { head = Buffer.alloc(4); head[1] = 126; head.writeUInt16BE(len, 2); }
+  else { head = Buffer.alloc(10); head[1] = 127; head.writeBigUInt64BE(BigInt(len), 2); }
+  head[0] = 0x81; // FIN + texto
+  return Buffer.concat([head, payload]);
+}
+const WS_PING_FRAME = Buffer.from([0x89, 0]); // v2.27 heartbeat
+function wsSendFrame(socket, frame, droppable) {
   if (!socket || socket.destroyed) return;
   // v1.75 backpressure: cliente lento/morto nao acumula estado
   // velho na fila TCP (head-of-line atrasava gol/chute e a
@@ -170,15 +206,12 @@ function wsSendRaw(socket, payload, droppable) {
   const queued = socket.writableLength || 0;
   if (droppable && queued > 8192) return; // v2.16: estado velho nao enfileira na frente de kick/gol
   if (queued > 1048576) { try { socket.destroy(); } catch (e) {} return; }
-  const len = payload.length;
-  let head;
-  if (len < 126) { head = Buffer.alloc(2); head[1] = len; }
-  else if (len < 65536) { head = Buffer.alloc(4); head[1] = 126; head.writeUInt16BE(len, 2); }
-  else { head = Buffer.alloc(10); head[1] = 127; head.writeBigUInt64BE(BigInt(len), 2); }
-  head[0] = 0x81; // FIN + texto
-  try { socket.write(Buffer.concat([head, payload])); } catch (e) { /* cliente caiu */ }
+  try { socket.write(frame); } catch (e) { /* cliente caiu */ }
 }
-function wsAttach(socket, onMessage, onClose) {
+function wsSendRaw(socket, payload, droppable) {
+  wsSendFrame(socket, wsFrame(payload), droppable);
+}
+function wsAttach(socket, onMessage, onClose, onActivity) {
   let buf = Buffer.alloc(0), closed = false, frags = null, fragBytes = 0;
   let pingTokens = 10, pingAt = Date.now(); // v1.98: ping WS ~10/s por conexao
   const close = () => { if (!closed) { closed = true; frags = null; onClose(); } };
@@ -204,7 +237,9 @@ function wsAttach(socket, onMessage, onClose) {
       }
       buf = buf.subarray(off + maskLen + len);
       if (!masked) { socket.destroy(); return; } // RFC6455: cliente mascara
+      if (onActivity) onActivity(); // v2.27: qualquer frame = sinal de vida
       if (opcode === 0x8) { socket.end(); close(); return; }        // close
+      if (opcode === 0xa) continue; // v2.27: pong do heartbeat (WebView responde nativo)
       if (opcode === 0x9) {                                          // ping -> pong
         // v1.98: ping sem limite era amplificacao/CPU gratis
         // (pong por ping, fora do rate-limit de mensagens).
@@ -215,8 +250,10 @@ function wsAttach(socket, onMessage, onClose) {
         if (pingTokens < 1) continue;
         pingTokens -= 1;
         const pl = Math.min(payload.length, 125);
-        const pong = Buffer.from([0x8a, pl]);
-        try { socket.write(Buffer.concat([pong, payload.subarray(0, pl)])); } catch (e) {}
+        const pong = Buffer.alloc(2 + pl); // v2.27: sem concat
+        pong[0] = 0x8a; pong[1] = pl;
+        payload.copy(pong, 2, 0, pl);
+        try { socket.write(pong); } catch (e) {}
         continue;
       }
       if (opcode === 0x1 || opcode === 0x0) {
@@ -245,6 +282,10 @@ function wsAttach(socket, onMessage, onClose) {
   });
   socket.on('close', close);
   socket.on('error', close);
+  // v2.27: FIN do cliente em lobby ocioso (sem escrita do
+  // servidor p/ forcar RST) so emitia 'end' e a conexao ficava
+  // half-open: desconexao/graca/flush so aconteciam no heartbeat.
+  socket.on('end', () => { try { socket.end(); } catch (e) {} close(); });
 }
 
 // ---------- Partida ----------
@@ -298,6 +339,7 @@ class Match {
     this.onEnd = null;
     this.tick = 0; this.squeezeT = 0;
     this.lastKickAt = 0; this.lastKickSide = -1; // v1.98: ultimo disparo (disputa)
+    this._lastRejectSnap = 0; // v2.27: snapshot corretivo do kick_reject coalescido
     this.dead = false;
     // v2.02 SAIDA DE BOLA online (regra de partida, casual e
     // ranqueada): sorteio inicial, barreira de 5s p/ o adversario
@@ -578,7 +620,7 @@ class Match {
     // parede/poste/rede, contato com momentum, 4 sub-passos) —
     // a simulacao local do cliente nao diverge do servidor
     const b = this.ball;
-    const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
+    const gy0 = GY0, gy1 = GY1; // v2.27 hoisted
     const inBox = (b.x < 0 || b.x > W) && b.y > gy0 && b.y < gy1 &&
       b.x > -GOAL_DEPTH && b.x < W + GOAL_DEPTH;
     if (inBox) { b.vx *= 0.90; b.vy *= 0.90; }
@@ -766,10 +808,18 @@ class Match {
     // que previu o chute so descobria pelo proximo estado e a bola
     // fantasma voava ate a correcao (sensacao de lag no chute).
     const reject = () => { const c = this.clients[side];
+      // v2.27: kick_reject continua IMEDIATO; so o snapshot
+      // corretivo extra coalesce a ~10/s por partida (o tick ja
+      // manda estado a 60Hz; rajada de claims recusados nao vira
+      // rajada de estados p/ os dois).
       if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
         ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
                 vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
-      this.broadcastState(); };
+      const nowR = Date.now();
+      if (nowR - this._lastRejectSnap >= 100) {
+        this._lastRejectSnap = nowR;
+        this.broadcastState();
+      } };
     if (this.goalSeq) { // v2.24: sem chute na comemoracao (resolve o id)
       if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
       else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
@@ -861,6 +911,15 @@ class Match {
     this.broadcastState(); // v2.16: jogadores+ack junto do evento
   }
   broadcastState() {
+    // v2.27: sem nenhum cliente vivo (socket real) nao monta
+    // payload a 60Hz p/ ninguem (ex.: os dois em graca). Fakes
+    // de teste sem socket seguem recebendo via broadcast().
+    let anySocket = false, anyLive = false;
+    for (const c of this.clients) {
+      if (c && c.socket) { anySocket = true;
+        if (!c.gone && !c.socket.destroyed) anyLive = true; }
+    }
+    if (anySocket && !anyLive) return;
     const b = this.ball;
     const koNow = Date.now(); // v2.02: estado da saida de bola
     const koOn = this.koActive && koNow < this.koUntil;
@@ -886,12 +945,16 @@ class Match {
   }
   clampBallInside(gy0, gy1) {
     const b = this.ball;
-    for (const side of [0, 1]) {
+    for (let side = 0; side < 2; side++) {
       if (side ? b.x <= W : b.x >= 0) continue;
-      const dir = side ? 1 : -1, mx = side ? W : 0, bx = mx + dir * GOAL_DEPTH;
-      const segs = [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
+      // v2.27: segmentos pre-montados (gy0/gy1 sao sempre GY0/GY1
+      // nos chamadores; fora disso, monta como antes)
+      const segs = (gy0 === GY0 && gy1 === GY1) ? NET_SEGS[side]
+        : (() => { const dir = side ? 1 : -1, mx = side ? W : 0,
+                     bx = mx + dir * GOAL_DEPTH;
+            return [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
                     [mx, gy1, bx, gy1 - GOAL_BACK_INSET],
-                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]];
+                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]]; })();
       for (const sg of segs) this.resolveNetSegment(sg, false);
     }
     b.y = clamp(b.y, BALL_R, H - BALL_R);
@@ -940,15 +1003,17 @@ class Match {
     // mesmos eventos; retorna o marcador ou -1)
     if (b.y > gy0 && b.y < gy1 && (b.x + BALL_R < 0 || b.x - BALL_R > W))
       return b.x < 0 ? 1 : 0;
-    for (const side of [0, 1]) {
+    for (let side = 0; side < 2; side++) {
       if (side ? b.x <= W : b.x >= 0) continue;
-      const dir = side ? 1 : -1, mx = side ? W : 0, bx = mx + dir * GOAL_DEPTH;
-      const segs = [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
+      const segs = (gy0 === GY0 && gy1 === GY1) ? NET_SEGS[side] // v2.27 hoisted
+        : (() => { const dir = side ? 1 : -1, mx = side ? W : 0,
+                     bx = mx + dir * GOAL_DEPTH;
+            return [[mx, gy0, bx, gy0 + GOAL_BACK_INSET],
                     [mx, gy1, bx, gy1 - GOAL_BACK_INSET],
-                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]];
+                    [bx, gy0 + GOAL_BACK_INSET, bx, gy1 - GOAL_BACK_INSET]]; })();
       for (const sg of segs) this.resolveNetSegment(sg, true);
     }
-    for (const [px, py] of [[0, gy0], [0, gy1], [W, gy0], [W, gy1]]) {
+    for (const post of POST_POINTS) { const px = post[0], py = post[1];
       let dx = b.x - px, dy = b.y - py;
       const d = Math.hypot(dx, dy), min = BALL_R + POST_R;
       if (d < min) {
@@ -980,7 +1045,7 @@ class Match {
     // v1.98: igual ao cliente — a bola separada nao pode ficar
     // fora da linha/rede (antes so os chamadores clampavam, e
     // nem todos: collideBall chamava sem clamp depois)
-    this.clampBallInside(H / 2 - GOAL / 2, H / 2 + GOAL / 2);
+    this.clampBallInside(GY0, GY1); // v2.27 hoisted
   }
   wallPinDrag(p) {
     // v1.99 PRENSA NA PAREDE: igual ao cliente — bola encostada
@@ -988,7 +1053,7 @@ class Match {
     // bola junto ao longo da parede, ate a velocidade tangencial
     // do jogador, nunca alem; reacao leve no corpo.
     const b = this.ball;
-    const gy0 = H / 2 - GOAL / 2, gy1 = H / 2 + GOAL / 2;
+    const gy0 = GY0, gy1 = GY1; // v2.27 hoisted
     let nx = 0, ny = 0;
     if (b.y <= BALL_R + 1.5) ny = -1;
     else if (b.y >= H - BALL_R - 1.5) ny = 1;
@@ -1036,9 +1101,10 @@ class Match {
     if (sp > BALL_MAX) { b.vx *= BALL_MAX / sp; b.vy *= BALL_MAX / sp; }
   }
   broadcast(obj) {
-    const payload = Buffer.from(JSON.stringify(obj));
+    // v2.27: frame unico reutilizado p/ os dois destinatarios
+    const frame = wsFrame(Buffer.from(JSON.stringify(obj)));
     const droppable = obj.t === 'state'; // v1.75: estado velho nao enfileira
-    for (const c of this.clients) if (c && !c.gone) wsSendRaw(c.socket, payload, droppable);
+    for (const c of this.clients) if (c && !c.gone) wsSendFrame(c.socket, frame, droppable);
   }
   destroy() { this.dead = true; clearInterval(this.timer); }
 }
@@ -1697,19 +1763,100 @@ function rebuildGoogleIndex() {
     if (p.googleSub) googleSubIndex.set(p.googleSub, p.id);
 }
 rebuildGoogleIndex();
-function saveRankedDb() {
+// v2.27 SAVE: dois caminhos, mesma escrita atomica (tmp+rename)
+// e mesmo formato. CRITICO (saveRankedDb, sincrono como antes):
+// pending pre-apply + apply do resultado ranqueado, criacao de
+// conta/credenciais (token/recovery/Google/logout), exclusao de
+// conta e flag de integridade no boot — nada disso pode esperar.
+// COSMETICO (scheduleSaveRankedDb): nome, favorito, piso de
+// carteira, compra/presente/equipar, diaria/missao, amigos/
+// bloqueio, denuncia e baixa de pendingNotices. Esses coalescem
+// numa fila assincrona serializada (janela de 1s do primeiro
+// dirty; flush imediato na desconexao e no SIGTERM). Como o
+// snapshot e do banco inteiro, crash dentro da janela reverte
+// debito+credito juntos (compra/piso/diaria refazem sem duplicar;
+// presente idempotente por reqId tambem reverte inteiro).
+// Serializacao: geracao invalida escrita assincrona em voo quando
+// um save critico sincrono passa na frente — o rename assincrono
+// so acontece (sincrono, no callback) se a geracao nao mudou,
+// entao snapshot velho nunca sobrescreve o novo.
+const SAVE_COALESCE_MS = Number(process.env.SAVE_COALESCE_MS || 1000); // env so p/ teste
+let saveDirty = false, saveTimer = null, saveWriting = false;
+let saveGen = 0, lastBakAt = 0;
+function rotateBakIfDue() {
+  const now = Date.now();
+  if (now - lastBakAt < 60000) return; // v2.27: .bak no max 1x/min
+  lastBakAt = now;
+  // backup rotativo .bak1-.bak3 antes de sobrescrever
+  for (const [from, to] of [[RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'],
+                            [RANKED_DATA_FILE + '.bak1', RANKED_DATA_FILE + '.bak2'],
+                            [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1']]) {
+    try { fs.copyFileSync(from, to); } catch (e) { /* ainda nao existe */ }
+  }
+}
+function saveRankedDb() { // critico: sincrono, como antes da v2.27
+  saveGen++; // invalida escrita assincrona em voo (snapshot velho)
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  saveDirty = false;
   try {
     fs.mkdirSync(path.dirname(RANKED_DATA_FILE), { recursive: true });
-    // backup rotativo .bak1-.bak3 antes de sobrescrever
-    for (const [from, to] of [[RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'],
-                              [RANKED_DATA_FILE + '.bak1', RANKED_DATA_FILE + '.bak2'],
-                              [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1']]) {
-      try { fs.copyFileSync(from, to); } catch (e) { /* ainda nao existe */ }
-    }
+    rotateBakIfDue();
     const tmp = RANKED_DATA_FILE + '.tmp-' + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(rankedDb));
     fs.renameSync(tmp, RANKED_DATA_FILE); // escrita atomica
   } catch (e) { console.error('ranqueado: falha ao salvar', e.message); }
+}
+function scheduleSaveRankedDb() { // cosmetico: coalesce 1s, async
+  saveDirty = true;
+  if (saveTimer || saveWriting) return; // ja agendado/em voo: coalesce
+  saveTimer = setTimeout(flushSaveRankedDbAsync, SAVE_COALESCE_MS);
+  if (saveTimer.unref) saveTimer.unref();
+}
+function flushSaveRankedDbAsync() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  if (!saveDirty || saveWriting) return;
+  saveDirty = false;
+  saveWriting = true;
+  const gen = ++saveGen;
+  let data;
+  try {
+    fs.mkdirSync(path.dirname(RANKED_DATA_FILE), { recursive: true });
+    rotateBakIfDue();
+    data = JSON.stringify(rankedDb);
+  } catch (e) {
+    saveWriting = false; saveDirty = true;
+    console.error('ranqueado: falha ao salvar', e.message);
+    return;
+  }
+  // tmp proprio: save critico sincrono durante a escrita async
+  // usa outro arquivo e nunca intercala bytes neste snapshot
+  const tmp = RANKED_DATA_FILE + '.tmp-async-' + process.pid;
+  fs.writeFile(tmp, data, err => {
+    saveWriting = false;
+    if (err) {
+      console.error('ranqueado: falha ao salvar', err.message);
+      saveDirty = true; // tenta de novo no proximo agendamento
+      if (!saveTimer) {
+        saveTimer = setTimeout(flushSaveRankedDbAsync, 5000);
+        if (saveTimer.unref) saveTimer.unref();
+      }
+      return;
+    }
+    if (gen !== saveGen) {
+      // save critico sincrono ja gravou estado mais novo: descarta
+      try { fs.unlinkSync(tmp); } catch (e) {}
+    } else {
+      try { fs.renameSync(tmp, RANKED_DATA_FILE); } // atomico
+      catch (e) { console.error('ranqueado: falha ao salvar', e.message);
+                  saveDirty = true; }
+    }
+    if (saveDirty) scheduleSaveRankedDb(); // mutacao durante a escrita
+  });
+}
+// Flush sincrono do pendente (SIGTERM): so escreve se ha dirty
+// ou escrita assincrona em voo (cujo snapshot pode estar velho).
+function flushSaveRankedDbSync() {
+  if (saveDirty || saveWriting || saveTimer) saveRankedDb();
 }
 function createAccount(name, google) {
   let id;
@@ -1737,7 +1884,8 @@ function createAccount(name, google) {
   });
   rankedDb.players[id] = player;
   if (player.googleSub) googleSubIndex.set(player.googleSub, id);
-  saveRankedDb();
+  invalidateSortedPlayers(); // v2.27
+  saveRankedDb(); // critico: credenciais emitidas ja persistidas
   return { player, token, recoveryCode };
 }
 function rotateSessionToken(player) {
@@ -1748,8 +1896,15 @@ function rotateSessionToken(player) {
 }
 // Ranking mundial: pontos, vitorias, aproveitamento, menos
 // derrotas, quem alcancou os pontos antes.
+// v2.27: cache da ordenacao (mesmo comparador/desempate).
+// Invalidado quando pontos/stats/nome mudam, conta entra ou sai
+// (applyRankedMatch, createAccount, rank_name, exclusao). O
+// array retornado e o cache: chamadores nao podem mutar.
+let sortedCache = null, sortedPosCache = null;
+function invalidateSortedPlayers() { sortedCache = null; sortedPosCache = null; }
 function sortedPlayers() {
-  return Object.values(rankedDb.players).sort((a, b) => {
+  if (sortedCache) return sortedCache;
+  sortedCache = Object.values(rankedDb.players).sort((a, b) => {
     if (b.points !== a.points) return b.points - a.points;
     if (b.stats.w !== a.stats.w) return b.stats.w - a.stats.w;
     const pa = a.stats.w + a.stats.d + a.stats.l;
@@ -1761,10 +1916,13 @@ function sortedPlayers() {
       return a.pointsReachedAt - b.pointsReachedAt;
     return a.createdAt - b.createdAt;
   });
+  sortedPosCache = new Map(sortedCache.map((pl, i) => [pl.id, i]));
+  return sortedCache;
 }
 function positionOf(playerId) {
-  const idx = sortedPlayers().findIndex(p => p.id === playerId);
-  return idx < 0 ? null : idx + 1;
+  sortedPlayers(); // garante cache+mapa
+  const idx = sortedPosCache.get(playerId);
+  return idx === undefined ? null : idx + 1;
 }
 // v2.04: clientes conectados autenticados agora.
 function onlineCount() {
@@ -1988,6 +2146,7 @@ function applyRankedMatch(matchId) {
   }
   rec.status = 'applied';
   rec.appliedAt = Date.now();
+  invalidateSortedPlayers(); // v2.27: pontos/stats mudaram
   checkAntiFarm(rec.ids, at);
   verifyIntegrity();
   for (let i = 0; i < 2; i++) {
@@ -2023,7 +2182,7 @@ function finalizeRankedMatch(room, score, reason, goalEvents, abandonSide) {
       ranksAtStart: room.ranked.ranksAtStart,
       namesAtStart: room.ranked.namesAtStart,
       abandonSide: abandonSide == null ? null : abandonSide };
-    saveRankedDb();
+    saveRankedDb(); // v2.27 CRITICO: pending sincrono pre-apply
   }
   applyRankedMatch(matchId);
 }
@@ -2428,7 +2587,7 @@ function attachAccount(client, player) {
     if (other.room && other.room.ranked && other.room.match &&
         other.room.players[other.side] === other) {
       const room = other.room, side = other.side;
-      clearTimeout(other.graceTimer);
+      clearTimeout(other.graceTimer); other.graceTimer = null; // v2.27
       other.room = null; other.match = null;
       room.players[side] = client;
       client.room = room; client.side = side; client.match = room.match;
@@ -2444,7 +2603,7 @@ function attachAccount(client, player) {
       const side = room.ranked.ids.indexOf(player.id);
       if (side < 0 || room.players[side] === client) continue;
       const old = room.players[side];
-      if (old) { clearTimeout(old.graceTimer); old.room = null; old.match = null; }
+      if (old) { clearTimeout(old.graceTimer); old.graceTimer = null; old.room = null; old.match = null; } // v2.27
       room.players[side] = client;
       client.room = room; client.side = side; client.match = room.match;
       room.match.clients[side] = client;
@@ -2460,7 +2619,7 @@ function attachAccount(client, player) {
 function sendAuthOk(client, player, extra) {
   // Piso de carteira a cada entrada (token, recuperacao,
   // conta nova, Google e codigo passam todos por aqui).
-  if (applyWalletFloor(player)) saveRankedDb();
+  if (applyWalletFloor(player)) scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
   wsSend(client.socket, Object.assign({ t: 'rank_auth_ok',
     playerId: player.id, googleEnabled: GOOGLE_CONFIGURED,
     minClientVersion: MIN_CLIENT_VERSION, // v2.04
@@ -2469,7 +2628,7 @@ function sendAuthOk(client, player, extra) {
   const notices = rankedDb.pendingNotices[player.id] || [];
   if (notices.length) {
     delete rankedDb.pendingNotices[player.id];
-    saveRankedDb();
+    scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
     for (const notice of notices) wsSend(client.socket, notice);
   }
   if (client._resumeRankedRoom) {
@@ -2643,7 +2802,7 @@ function handleRankMessage(client, msg) {
       const player = rankedDb.players[client.accountId];
       player.name = name;
       client.name = name;
-      saveRankedDb();
+      invalidateSortedPlayers(); scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return wsSend(client.socket, { t: 'rank_profile', profile: profileOf(player) });
     }
     case 'rank_profile': {
@@ -2704,7 +2863,7 @@ function handleRankMessage(client, msg) {
       player.coins += coins;
       player.diamonds += diamonds;
       player.daily = { lastDay: today, streak };
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, { coins, diamonds, streak });
     }
     case 'rank_mission_claim': { // v2.04
@@ -2723,7 +2882,7 @@ function handleRankMessage(client, msg) {
       mis.claimed.push(def.id);
       player.coins += def.reward.coins;
       player.diamonds += def.reward.diamonds;
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player,
         { coins: def.reward.coins, diamonds: def.reward.diamonds });
     }
@@ -2746,7 +2905,7 @@ function handleRankMessage(client, msg) {
       if (player.skinsOwned.includes(skin))
         return rankError(client, 'skin_owned', 'Você já tem essa skin.');
       if (cost.free) { player.skinsOwned.push(skin);
-        player.equippedSkin = skin; saveRankedDb();
+        player.equippedSkin = skin; scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
         return sendWallet(client, player, null, { skin }); }
       if (cost.seasonal && !seasonalAvailable())
         return rankError(client, 'skin_seasonal_expired',
@@ -2776,7 +2935,7 @@ function handleRankMessage(client, msg) {
         basePrice: priced.basePrice, pricePaid: priced.price,
         discountPct: priced.discountPct, cashbackCoins: cashback,
         firstPurchaseBonus, day: today, at: Date.now() });
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, null, {
         // info da compra (campos novos; cliente antigo ignora)
         skin, currency: priced.currency, pricePaid: priced.price,
@@ -2844,7 +3003,7 @@ function handleRankMessage(client, msg) {
       rankedDb.shopAudit.push({ type: 'gift', fromId: player.id,
         toId: friendId, skin, currency: 'diamonds',
         pricePaid: cost.diamonds, reqId, at });
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       const friendClient = findClientByAccount(friendId);
       if (friendClient) // avisa o amigo online (cliente antigo ignora)
         wsSend(friendClient.socket, { t: 'rank_gift_received',
@@ -2865,7 +3024,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'skin_not_owned',
           'Você ainda não tem essa skin.');
       player.equippedSkin = skin;
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player);
     }
     case 'rank_buy_item': { // v2.12 cosmetico generico (compra ja equipa)
@@ -2879,7 +3038,7 @@ function handleRankMessage(client, msg) {
       if (player.cosmeticsOwned.includes(item)) {
         // idempotente: repetir a compra nao debita de novo
         player.equippedCosmetics[cat.type] = item;
-        saveRankedDb();
+        scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
         return sendWallet(client, player, null, {
           item, duplicate: true, pricePaid: 0,
           purchase: { item, duplicate: true, pricePaid: 0 } });
@@ -2909,7 +3068,7 @@ function handleRankMessage(client, msg) {
         currency: priced.currency, pricePaid: priced.price,
         cashbackCoins: cashback, firstPurchaseBonus,
         day: today, at: Date.now() });
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, null, {
         item, currency: priced.currency, pricePaid: priced.price,
         cashback,
@@ -2926,7 +3085,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'item_unknown', 'Tipo desconhecido.');
       if (msg.item == null || msg.item === '') {
         player.equippedCosmetics[type] = COSMETIC_DEFAULTS[type];
-        saveRankedDb();
+        scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
         return sendWallet(client, player, null,
           { item: null, itemType: type });
       }
@@ -2938,7 +3097,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'item_not_owned',
           'Você ainda não tem esse item.');
       player.equippedCosmetics[type] = item;
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, null,
         { item, itemType: type });
     }
@@ -2957,7 +3116,7 @@ function handleRankMessage(client, msg) {
             'Limite de favoritos atingido.');
         player.favorites.push(key);
       }
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, null,
         { favorite: key, favorited: i < 0 });
     }
@@ -2989,14 +3148,14 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'blocked',
           'Não foi possível adicionar esse jogador.');
       player.friends.push(target.id);
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendFriends(client, player);
     }
     case 'rank_friend_remove': { // v2.04 (idempotente)
       const player = requirePlayer(client);
       if (!player) return;
       player.friends = player.friends.filter(id => id !== String(msg.id || ''));
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendFriends(client, player);
     }
     case 'rank_block': { // v2.04: sai dos amigos, barra pareamento
@@ -3009,14 +3168,14 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'not_found', 'Jogador não encontrado.');
       player.friends = player.friends.filter(f => f !== id);
       if (!player.blocked.includes(id)) player.blocked.push(id);
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendFriends(client, player);
     }
     case 'rank_unblock': { // v2.04 (idempotente)
       const player = requirePlayer(client);
       if (!player) return;
       player.blocked = player.blocked.filter(id => id !== String(msg.id || ''));
-      saveRankedDb();
+      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendFriends(client, player);
     }
     case 'rank_delete_account': { // v2.04 exclusao definitiva
@@ -3042,7 +3201,8 @@ function handleRankMessage(client, msg) {
       // auditoria/partidas antigas ficam como registro minimo
       // (sem o jogador, nao expoem perfil nem permitem login)
       for (const c of clients) if (c.accountId === id) c.accountId = null;
-      saveRankedDb();
+      invalidateSortedPlayers(); // v2.27
+      saveRankedDb(); // v2.27 CRITICO: exclusao definitiva sincrona
       console.log('ranqueado: conta excluida pelo jogador', id);
       return wsSend(client.socket, { t: 'rank_account_deleted' });
     }
@@ -3054,7 +3214,7 @@ function handleRankMessage(client, msg) {
       const filtered = query
         ? sorted.filter(p => p.name.toLowerCase().includes(query)) : sorted;
       const rows = filtered.slice(offset, offset + limit).map(p => ({
-        pos: sorted.indexOf(p) + 1, id: p.id, name: p.name,
+        pos: positionOf(p.id), id: p.id, name: p.name, // v2.27 cache
         points: p.points, rankName: rankNameFor(p.points), w: p.stats.w }));
       return wsSend(client.socket, { t: 'rank_leaderboard',
         total: filtered.length, offset, rows,
@@ -3081,7 +3241,8 @@ function handleRankMessage(client, msg) {
         description: String(msg.description || '').slice(0, 500),
         matchId: msg.matchId ? String(msg.matchId).slice(0, 64) : null,
         at: now, status: 'open' });
-      saveRankedDb();
+      saveRankedDb(); // v2.27: denuncia e registro de moderacao
+      // (integridade, max 5/dia): sincrono, nao coalesce
       return wsSend(client.socket, { t: 'rank_report_ok',
         message: 'Denúncia registrada. Nossa equipe vai analisar.' });
     }
@@ -3115,16 +3276,39 @@ function publicRoomView(room) {
   return { id: room.id, name: room.name, host: room.players[0] ? room.players[0].name : '',
            players: room.players.filter(Boolean).length, status: roomStatus(room) };
 }
+// v2.27: broadcastRooms coalescido — dirty-flag + flush no max
+// 1x/300ms (primeiro apos idle sai na hora; rajada vira 1 flush
+// trailing com o estado final). Payload/frame cacheados entre
+// flushes sem mudanca. hello (sendRooms) responde direto, sem
+// esperar a janela, reaproveitando o cache se estiver limpo.
+const ROOMS_COALESCE_MS = Number(process.env.ROOMS_COALESCE_MS || 300); // env so p/ teste
+let roomsDirty = false, roomsTimer = null, roomsLastFlush = 0;
+let roomsPayloadCache = null;
 function roomsPayload() {
+  if (roomsPayloadCache) return roomsPayloadCache;
   const list = [...rooms.values()]
     .filter(r => r.visibility === 'public' && !r.closed)
     .sort((a, b) => a.createdAt - b.createdAt)
     .map(publicRoomView);
-  return Buffer.from(JSON.stringify({ t: 'rooms', rooms: list }));
+  roomsPayloadCache = Buffer.from(JSON.stringify({ t: 'rooms', rooms: list }));
+  return roomsPayloadCache;
+}
+function flushRooms() {
+  if (roomsTimer) { clearTimeout(roomsTimer); roomsTimer = null; }
+  if (!roomsDirty) return;
+  roomsDirty = false;
+  roomsLastFlush = Date.now();
+  const frame = wsFrame(roomsPayload()); // frame unico p/ todos
+  for (const c of clients) if (!c.gone) wsSendFrame(c.socket, frame, true);
 }
 function broadcastRooms() {
-  const payload = roomsPayload(); // serializa 1x p/ todos
-  for (const c of clients) if (!c.gone) wsSendRaw(c.socket, payload, true);
+  roomsDirty = true;
+  roomsPayloadCache = null; // estado mudou: payload remontado no flush
+  if (roomsTimer) return; // ja ha flush agendado: coalesce
+  const wait = ROOMS_COALESCE_MS - (Date.now() - roomsLastFlush);
+  if (wait <= 0) { flushRooms(); return; }
+  roomsTimer = setTimeout(flushRooms, wait);
+  if (roomsTimer.unref) roomsTimer.unref();
 }
 function sendRooms(client) { // v1.75: hello responde so a quem pediu
   if (!client.gone) wsSendRaw(client.socket, roomsPayload(), true);
@@ -3173,7 +3357,7 @@ function joinRoom(client, room, viaCode) {
   for (let i = 0; i < 2; i++) {
     const p = room.players[i];
     if (p && p.gone && p.name === client.name) {
-      clearTimeout(p.graceTimer);
+      clearTimeout(p.graceTimer); p.graceTimer = null; // v2.27
       room.players[i] = client;
       client.room = room; client.side = i;
       if (room.match) {
@@ -3333,7 +3517,8 @@ setInterval(() => {
 const PUBLIC_APK_URL = 'https://drive.usercontent.google.com/download?id=' +
   '11miSZD_DdO_xcZlb5nbdj4hXXHBstVIi&export=download&confirm=t';
 const SUPPORT_EMAIL = 'achadinhosinteligentes66@gmail.com';
-function publicPage(res, title, bodyHtml) {
+// v2.27: paginas publicas pre-montadas em Buffer 1x no boot
+function buildPublicPage(title, bodyHtml) {
   const html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + title + ' — X1 ARENA</title>' +
@@ -3370,16 +3555,20 @@ function publicPage(res, title, bodyHtml) {
     SUPPORT_EMAIL + '</a><br><a href="/">Página inicial</a> • ' +
     '<a href="/privacidade">Política de Privacidade</a> • ' +
     '<a href="/termos">Termos de Uso</a></footer></body></html>';
+  return Buffer.from(html);
+}
+function sendPublicPage(res, pageBuf) {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': pageBuf.length,
     'Cache-Control': 'public, max-age=300',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; " +
       "img-src data:; base-uri 'none'; frame-ancestors 'none'" });
-  res.end(html);
+  res.end(pageBuf);
 }
-function homePage(res) {
-  return publicPage(res, 'Página inicial',
+function homePage() {
+  return buildPublicPage('Página inicial',
     '<p class="sub">Duelo de futebol 1v1 • Azul × Vermelho • Quem manda na arena?</p>' +
     '<section class="card"><h1>O jogo</h1>' +
     '<p>O <b>X1 ARENA</b> é um jogo de futebol 1 contra 1 em arena: ' +
@@ -3403,8 +3592,8 @@ function homePage(res) {
     '<p>Suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' + SUPPORT_EMAIL +
     '</a></p></section>');
 }
-function privacyPage(res) {
-  return publicPage(res, 'Política de Privacidade',
+function privacyPage() {
+  return buildPublicPage('Política de Privacidade',
     '<section class="card"><h1>Política de Privacidade</h1>' +
     '<p><b>Última atualização:</b> 13 de dezembro de 2026.</p>' +
     '<p>Esta política explica, em linguagem simples, quais dados o ' +
@@ -3472,8 +3661,8 @@ function privacyPage(res) {
     'Mudanças relevantes de finalidade serão comunicadas no jogo ' +
     'ou nesta página antes de valerem.</p></section>');
 }
-function termsPage(res) { // v2.04
-  return publicPage(res, 'Termos de Uso',
+function termsPage() { // v2.04
+  return buildPublicPage('Termos de Uso',
     '<section class="card"><h1>Termos de Uso</h1>' +
     '<p><b>Última atualização:</b> 13 de dezembro de 2026.</p>' +
     '<p>Ao jogar o <b>X1 ARENA</b> você concorda com estes termos. ' +
@@ -3522,6 +3711,36 @@ function termsPage(res) { // v2.04
 }
 
 
+const HOME_PAGE = homePage(); // v2.27 pre-montadas
+const PRIVACY_PAGE = privacyPage();
+const TERMS_PAGE = termsPage();
+// v2.27: /health cacheado por 1s, com assinatura dos contadores:
+// se rooms/matches/clients/online/players/queue/integridade
+// mudaram, remonta na hora (health nunca mente contador); sem
+// mudanca, polling repetido reaproveita o Buffer por ate 1s.
+let healthCache = { at: 0, body: null, sig: '' };
+function healthBody() {
+  const now = Date.now();
+  let playing = 0;
+  for (const r of rooms.values()) if (r.match) playing++;
+  const online = onlineCount();
+  const sig = rooms.size + '|' + playing + '|' + clients.size + '|' +
+    online + '|' + Object.keys(rankedDb.players).length + '|' +
+    rankQueue.size + '|' + lastIntegrity.ok;
+  if (healthCache.body && healthCache.sig === sig &&
+      now - healthCache.at < 1000) return healthCache.body;
+  healthCache = { at: now, sig, body: Buffer.from(JSON.stringify({
+    ok: true, service: 'futebol-x1-servidor',
+    rooms: rooms.size, matches: playing, clients: clients.size,
+    online, // v2.04 autenticados conectados
+    minClientVersion: MIN_CLIENT_VERSION,
+    ranked: { players: Object.keys(rankedDb.players).length,
+              queue: rankQueue.size, integrityOk: lastIntegrity.ok,
+              online,
+              minClientVersion: MIN_CLIENT_VERSION,
+              googleEnabled: GOOGLE_CONFIGURED } })) };
+  return healthCache.body;
+}
 const server = http.createServer((req, res) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); }
@@ -3540,23 +3759,15 @@ const server = http.createServer((req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return;
     }
-    if (url.pathname === '/') return homePage(res);
-    if (url.pathname === '/termos') return termsPage(res);
-    return privacyPage(res);
+    if (url.pathname === '/') return sendPublicPage(res, HOME_PAGE);
+    if (url.pathname === '/termos') return sendPublicPage(res, TERMS_PAGE);
+    return sendPublicPage(res, PRIVACY_PAGE);
   }
   if (url.pathname === '/health') {
-    let playing = 0;
-    for (const r of rooms.values()) if (r.match) playing++;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'futebol-x1-servidor',
-      rooms: rooms.size, matches: playing, clients: clients.size,
-      online: onlineCount(), // v2.04 autenticados conectados
-      minClientVersion: MIN_CLIENT_VERSION,
-      ranked: { players: Object.keys(rankedDb.players).length,
-                queue: rankQueue.size, integrityOk: lastIntegrity.ok,
-                online: onlineCount(),
-                minClientVersion: MIN_CLIENT_VERSION,
-                googleEnabled: GOOGLE_CONFIGURED } }));
+    const body = healthBody(); // v2.27 cache 1s
+    res.writeHead(200, { 'Content-Type': 'application/json',
+      'Content-Length': body.length, 'Cache-Control': 'no-store' });
+    res.end(body);
   } else { res.writeHead(404); res.end(); }
 });
 server.on('upgrade', (req, socket) => {
@@ -3564,6 +3775,7 @@ server.on('upgrade', (req, socket) => {
   if (clients.size >= 500) { try { socket.destroy(); } catch (e) {} return; }
   const client = { socket, name: 'Jogador', room: null, match: null,
                    side: 0, gone: false, graceTimer: null,
+                   lastSeen: Date.now(), lastPingAt: 0, // v2.27 heartbeat
                    tokens: 240, tokensAt: Date.now(), joinTries: [],
                    accountId: null, clientVersion: 0, // v2.04
                    rankTokens: 30, rankTokensAt: Date.now(),
@@ -3729,13 +3941,47 @@ server.on('upgrade', (req, socket) => {
       if (p) p.input = { x: 0, y: 0, kick: false, pass: false, kh: false, ph: false,
                          kp: p.kickPresses, pp: p.passPresses };
     }
+    // v2.27: save cosmetico pendente flush ja na desconexao
+    // (async, serializado) em vez de esperar a janela de 1s.
+    if (saveDirty) flushSaveRankedDbAsync();
     const room = client.room;
-    if (!room) { broadcastRooms(); return; }
+    if (!room) return; // v2.27: sem sala, lista nao mudou: sem broadcast
     sendRoom(room); broadcastRooms();
-    client.graceTimer = setTimeout(() => leaveRoom(client, 'O adversário desconectou.'), RECONNECT_GRACE_MS);
+    client.graceTimer = setTimeout(() => {
+      client.graceTimer = null; // v2.27: varredura nao ve graca fantasma
+      leaveRoom(client, 'O adversário desconectou.');
+    }, RECONNECT_GRACE_MS);
     if (client.graceTimer.unref) client.graceTimer.unref();
-  });
+  }, () => { client.lastSeen = Date.now(); }); // v2.27 sinal de vida
 });
+// v2.27 HEARTBEAT: cliente so manda ping de aplicacao em partida
+// (5x/s no onlineStep); no lobby fica mudo. Servidor manda ping
+// WS a cada ~20s — WebView/browser responde pong nativamente,
+// mesmo em background com a aba viva — e qualquer frame recebido
+// (pong, input, ping, rank_*) renova lastSeen. Sem sinal por
+// 75s: terminate (socket.destroy) cai no onClose existente,
+// que segura a vaga na graca de reconexao de 30s. Nao derruba
+// lobby vivo (pong automatico) nem partida (input/ping 5x/s).
+const HEARTBEAT_PING_MS = Number(process.env.HEARTBEAT_PING_MS || 20000); // env so p/ teste
+const HEARTBEAT_TIMEOUT_MS = Number(process.env.HEARTBEAT_TIMEOUT_MS || 75000);
+function heartbeatTick() {
+  const now = Date.now();
+  for (const client of [...clients]) {
+    if (client.gone || !client.socket || client.socket.destroyed) continue;
+    if (now - (client.lastSeen || now) > HEARTBEAT_TIMEOUT_MS) {
+      try { client.socket.destroy(); } catch (e) {} // -> graca existente
+      continue;
+    }
+    if (now - (client.lastPingAt || 0) >= HEARTBEAT_PING_MS) {
+      client.lastPingAt = now;
+      if ((client.socket.writableLength || 0) <= 1048576) {
+        try { client.socket.write(WS_PING_FRAME); } catch (e) {}
+      }
+    }
+  }
+}
+setInterval(heartbeatTick,
+  Math.max(50, Math.min(HEARTBEAT_PING_MS, 5000))).unref();
 recoverPendingRanked(); // v2.02: pending do boot + integridade
 if (require.main === module)
   server.listen(PORT, '0.0.0.0', () => console.log('Futebol X1 servidor (salas) na porta', PORT));
@@ -3755,9 +4001,17 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   WALLET_FLOOR, applyWalletFloor,
-  rankedDb: () => rankedDb, Match }; // v2.24 teste sequencia de gol
+  rankedDb: () => rankedDb, Match, // v2.24 teste sequencia de gol
+  // v2.27 performance (teste unitario/integracao)
+  wsFrame, sortedPlayers, invalidateSortedPlayers, positionOf,
+  scheduleSaveRankedDb, flushSaveRankedDbAsync, flushSaveRankedDbSync,
+  broadcastRooms, flushRooms, heartbeatTick, healthBody,
+  perfState: () => ({ saveDirty, saveWriting, lastBakAt,
+    roomsDirty, roomsLastFlush,
+    sortedCached: !!sortedCache }) };
 // Deploy/sono da plataforma manda SIGTERM: encerra sem pendurar
 process.on('SIGTERM', () => {
+  flushSaveRankedDbSync(); // v2.27: cosmetico pendente nao se perde
   for (const room of rooms.values()) if (room.match) room.match.destroy();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
