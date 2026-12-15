@@ -2593,7 +2593,7 @@ function pushRecentMatch(player, entry) {
 }
 // v2.68: fim de partida online casual (sala/convite) entre 2 contas:
 // registra casualStats + recentMatches. Nao mexe em pontos/moedas.
-function recordCasualMatch(room, score, reason) {
+function recordCasualMatch(room, score, reason, forfeitSide) { // v3.21 desistir321
   if (room.ranked || room._casualRecorded) return;
   const [a, b] = room.players;
   if (!a || !b || !a.accountId || !b.accountId ||
@@ -2607,7 +2607,9 @@ function recordCasualMatch(room, score, reason) {
   const players = [pa, pb], clients = [a, b];
   for (let i = 0; i < 2; i++) {
     const p = players[i], opp = players[1 - i];
-    const result = score[i] === score[1 - i] ? 'draw'
+    const result = forfeitSide != null
+      ? (i === forfeitSide ? 'loss' : 'win') // v3.21 desistir321
+      : score[i] === score[1 - i] ? 'draw'
       : score[i] > score[1 - i] ? 'win' : 'loss';
     normalizePlayer(p);
     const cs = p.casualStats;
@@ -4175,9 +4177,18 @@ function joinRoom(client, room, viaCode) {
   touch(room);
   console.log(client.name, 'entrou na sala', room.code, '| jogadores:',
               room.players.filter(Boolean).length + '/2');
-  sendRoom(room); broadcastRooms();
   chatMatchSystem(room, 'join', client, client); // v2.29
   sendChatMatchHistory(client, room);
+  // v3.21 salaPublica321 (Lucas): sala publica encheu = achou
+  // jogador -> entra DIRETO na partida/contagem, sem tela
+  // Sala Publica/codigo. Privada mantem codigo + iniciar manual.
+  if (room.visibility === 'public' && room.players[0] &&
+      room.players[1] && !room.match &&
+      !room.players[0].gone && !room.players[1].gone) {
+    startRoomMatch(room);
+    return;
+  }
+  sendRoom(room); broadcastRooms();
 }
 // v2.55: loadout cosmetico validado p/ o oponente ver a skin
 // real (e bola/rastro/emoji equipados) na partida. So IDs do
@@ -4266,6 +4277,38 @@ function destroyRoom(room, message) {
   rooms.delete(room.id);
   console.log('sala encerrada:', room.code, '| salas:', rooms.size);
   broadcastRooms();
+}
+// v3.21 desistir321 (Lucas): desistir no online. Servidor
+// valida sala + partida ativa + lado de quem pediu; encerra
+// p/ os dois com match_end reason=forfeit. Ranqueada: derrota
+// -30 de quem desistiu, vitoria +30 do adversario (mesmo
+// finalizeRankedMatch do abandono, idempotente). Casual: sem
+// pontos, so registro W/L. Pedido fora de partida = ignorado.
+function handleForfeit(client) {
+  const room = client.room;
+  if (!room || room.closed || !room.match || room.match.ended) return false;
+  const side = room.players.indexOf(client);
+  if (side < 0 || client.match !== room.match) return false;
+  const m = room.match, score = m.score.slice();
+  const goalEvents = m.goalEvents.slice();
+  m.ended = true; m.endReason = 'forfeit'; m.onEnd = null;
+  room.match = null;
+  for (const p of room.players) if (p && p.match === m) p.match = null;
+  m.destroy();
+  for (const p of room.players)
+    if (p && !p.gone) wsSend(p.socket, { t: 'match_end', score,
+      reason: 'forfeit', forfeitSide: side, goldenGoal: false,
+      tick: m.tick, st: Date.now() });
+  chatMatchSystem(room, 'match_end', null, null,
+    'Fim de partida: ' + score[0] + ' x ' + score[1] +
+    ' (desistencia).');
+  if (room.ranked) finalizeRankedMatch(room, score, 'forfeit',
+    goalEvents, side);
+  else recordCasualMatch(room, score, 'forfeit', side);
+  touch(room); sendRoom(room); broadcastRooms();
+  console.log('desistencia na sala', room.code, 'lado', side,
+    room.ranked ? '(ranqueada)' : '(casual)');
+  return true;
 }
 // Sai da sala (voluntario ou queda definitiva). Durante a
 // partida, quem fica e avisado e a sala volta p/ aguardando.
@@ -4886,6 +4929,9 @@ server.on('upgrade', (req, socket) => {
       case 'leave_room':
         leaveRoom(client);
         break;
+      case 'forfeit_match': // v3.21 desistir321
+        handleForfeit(client);
+        break;
       case 'close_room': {
         const room = client.room;
         if (!room) break;
@@ -4900,7 +4946,8 @@ server.on('upgrade', (req, socket) => {
         if (room.ranked) // v2.02: sem revanche ranqueada por convite
           roomError(client, 'ranked_no_rematch',
             'Partida ranqueada não tem revanche manual. Procure pela fila.');
-        else if (room.players[0] !== client)
+        else if (room.players[0] !== client &&
+                 room.visibility !== 'public') // v3.21 revanche publica direta
           roomError(client, 'not_host', 'Só o anfitrião pode iniciar a partida.');
         else if (room.match)
           roomError(client, 'playing', 'A partida já começou.');
@@ -5067,6 +5114,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
   rankingV250Payload, publicProfileOf, syncPlayerXp, // v2.74
   rankedDb: () => rankedDb, Match, ACTION_R, COLLISION_R,
+  handleForfeit, createRoom, joinRoom, startRoomMatch, rooms: () => rooms, // v3.21 desistir321/salaPublica321 (teste)
   CLAIM_PENDING_MS, ACTION_HISTORY_MS, ACTION_HISTORY_MAX, // v2.48 fisica = offline
   // v2.27 performance (teste unitario/integracao)
   wsFrame, sortedPlayers, invalidateSortedPlayers, positionOf,
