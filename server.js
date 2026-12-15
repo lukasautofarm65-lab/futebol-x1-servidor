@@ -4332,7 +4332,8 @@ setInterval(() => {
 //  cliente -> {t:'chat_global_sync'}       (historico+presenca)
 //  cliente -> {t:'chat_match', text}       (so participante)
 //  cliente -> {t:'chat_match_sync'}        (historico da sala)
-//  servidor -> {t:'chat_global', id, ts, name, text, fromId, online}
+//  servidor -> {t:'chat_global', id, ts, name, text, fromId,
+//               skin, banner, online} (v3.25 skin/banner equipados)
 //  servidor -> {t:'chat_global_history', messages, online, total, maxLen}
 //  servidor -> {t:'chat_global_presence', online, total}
 //  servidor -> {t:'chat_match', id, ts, roomId, name, side, text,
@@ -4409,10 +4410,24 @@ function lobbyOnlineCount() {
   for (const c of clients) if (!c.gone && !c.room) n++;
   return n;
 }
+// v3.25 chatSkin325: skin/banner equipados validados p/ o chat
+// global (avatar skin sem letra + nome sobre banner no cliente).
+function chatSkinBanner325(accountId) {
+  const pl = accountId ? rankedDb.players[accountId] : null;
+  const skin = (pl && SKIN_CATALOG[pl.equippedSkin])
+    ? pl.equippedSkin : 'time_botafogo';
+  const b = pl && pl.equippedCosmetics && pl.equippedCosmetics.banner;
+  const banner = (b && COSMETIC_CATALOG[b] &&
+    COSMETIC_CATALOG[b].type === 'banner') ? b : 'banner_botafogo';
+  return { skin, banner };
+}
 function sendChatGlobalHistory(client) {
   if (client.gone || client.room) return; // global nao entra na sala
   wsSend(client.socket, { t: 'chat_global_history',
-    messages: lobbyChat.slice(), online: lobbyOnlineCount(),
+    // historico antigo sem skin/banner: enriquece com o equipado atual
+    messages: lobbyChat.map(m => (m.skin && m.banner) ? m
+      : Object.assign({}, m, chatSkinBanner325(m.fromId))),
+    online: lobbyOnlineCount(),
     total: clients.size, maxLen: CHAT_MAX_LEN });
 }
 function handleChatGlobal(client, msg) {
@@ -4424,8 +4439,9 @@ function handleChatGlobal(client, msg) {
       'O chat global é só do lobby. Na sala, use o chat da partida.');
   const text = sanitizeChatText(client, 'global', msg.text);
   if (text == null || !chatRateOk(client, 'global', text)) return;
-  const entry = { id: ++lobbyChatSeq, ts: Date.now(), name: client.name,
-    text, fromId: client.accountId || null };
+  const entry = Object.assign({ id: ++lobbyChatSeq, ts: Date.now(),
+    name: client.name, text, fromId: client.accountId || null },
+    chatSkinBanner325(client.accountId)); // v3.25 skin+banner
   lobbyChat.push(entry);
   if (lobbyChat.length > CHAT_HISTORY_MAX) lobbyChat.shift();
   const frame = wsFrame(Buffer.from(JSON.stringify(
@@ -5048,6 +5064,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   broadcastRooms, flushRooms, heartbeatTick, healthBody,
   // v2.29 chat (teste)
   CHAT_MAX_LEN, CHAT_HISTORY_MAX, lobbyChat: () => lobbyChat.slice(),
+  handleChatGlobal, sendChatGlobalHistory, chatSkinBanner325, // v3.25 (teste)
   chatPresenceTick,
   perfState: () => ({ saveDirty, saveWriting, lastBakAt,
     roomsDirty, roomsLastFlush,
