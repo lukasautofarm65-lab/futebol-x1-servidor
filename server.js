@@ -6,6 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const pushin = require('./pushinpay');
 
 const PACKAGES = Object.freeze({
   dia150: Object.freeze({ id: 'dia150', diamonds: 150, priceCents: 500 }),
@@ -75,6 +76,7 @@ function configFromEnv(env = process.env) {
     // CAKTO_OAUTH_SCOPES é legado e intencionalmente ignorado: o token
     // da Cakto aceita somente client_id/client_secret no corpo.
     fetchImpl: null,
+    pushinpay: pushin.pushinConfigFromEnv(env),
     logger: null
   };
 }
@@ -1152,13 +1154,19 @@ function createRateLimiter(limit, windowMs) {
 }
 function routeLabel(method, pathname) {
   if (pathname.startsWith('/recarga/status/')) return method + ' /recarga/status/:callback';
+  if (pathname.startsWith('/pushinpay/status/')) return method + ' /pushinpay/status/:callback';
   const known = ['/', '/health', '/recarga/charges', '/recarga/intents',
-    '/admin/offers-page', '/admin/cakto/offers', '/webhooks/cakto'];
+    '/admin/offers-page', '/admin/cakto/offers', '/webhooks/cakto',
+    '/pushinpay/charges', '/webhooks/pushinpay'];
   return method + ' ' + (known.includes(pathname) ? pathname : '/desconhecida');
 }
 function createServer(cfg = configFromEnv()) {
   const store = loadStore(cfg.storeFile);
   const client = createCaktoClient(cfg);
+  const pushinCfg = cfg.pushinpay || pushin.pushinConfigFromEnv({});
+  if (cfg.fetchImpl) pushinCfg.fetchImpl = cfg.fetchImpl;
+  const pushinStore = pushin.loadPushinStore(pushinCfg.storeFile);
+  const pushinClient = pushin.createPushinClient(pushinCfg);
   const chargeLimiter = createRateLimiter(10, 60 * 1000);
   const statusLimiter = createRateLimiter(180, 60 * 1000);
   const adminLimiter = createRateLimiter(20, 5 * 60 * 1000);
@@ -1193,6 +1201,9 @@ function createServer(cfg = configFromEnv()) {
             paymentActivated: missing.length === 0, missing,
             packages: packagesHealth(cfg),
             mode: missing.length ? 'payment_not_activated' : 'cakto_api_pix',
+            pushinpay: { configured: pushin.missingPushinConfig(pushinCfg).length === 0,
+              missing: pushin.missingPushinConfig(pushinCfg),
+              packages: Object.values(pushin.PUSHIN_PACKAGES) },
             adminDiagnosticConfigured: Boolean(cfg.intentCreateKey),
             requireCreateKey: Boolean(cfg.requireCreateKey),
             ...storeStatus(cfg.storeFile) }, cfg);
@@ -1306,6 +1317,42 @@ function createServer(cfg = configFromEnv()) {
           status = result.status;
           return sendJson(res, status, result.body, cfg);
         }
+        if (req.method === 'POST' && url.pathname === '/pushinpay/charges') {
+          if (cfg.requireCreateKey && !hasCreateKey(req, cfg)) {
+            status = 401;
+            return sendJson(res, status, { ok: false, reason: 'nao_autorizado' }, cfg);
+          }
+          if (!chargeLimiter(clientIp(req, cfg))) {
+            status = 429;
+            return sendJson(res, status, { ok: false, reason: 'rate_limit' }, cfg);
+          }
+          const body = JSON.parse(raw || '{}');
+          const result = await pushin.createPushinCharge(
+            pushinStore, body, pushinCfg, pushinClient);
+          if (result.status < 500) pushin.savePushinStore(pushinCfg.storeFile, pushinStore);
+          status = result.status;
+          return sendJson(res, status, result.body, cfg);
+        }
+        const pushinStatusMatch = url.pathname.match(/^\/pushinpay\/status\/(.+)$/);
+        if (req.method === 'GET' && pushinStatusMatch) {
+          const callback = decodeURIComponent(pushinStatusMatch[1]);
+          if (!statusLimiter(clientIp(req, cfg) + ':pushin:' + callback)) {
+            status = 429;
+            return sendJson(res, status, { ok: false, reason: 'rate_limit' }, cfg);
+          }
+          const result = await pushin.pushinStatus(pushinStore, callback,
+            pushinCfg, pushinClient, url.searchParams.get('refresh') === '1');
+          if (result.status < 300) pushin.savePushinStore(pushinCfg.storeFile, pushinStore);
+          status = result.status;
+          return sendJson(res, status, result.body, cfg);
+        }
+        if (req.method === 'POST' && url.pathname === '/webhooks/pushinpay') {
+          const result = pushin.processPushinWebhook(
+            pushinStore, JSON.parse(raw || '{}'), req.headers, pushinCfg);
+          if (result.status < 300) pushin.savePushinStore(pushinCfg.storeFile, pushinStore);
+          status = result.status;
+          return sendJson(res, status, result.body, cfg);
+        }
         status = 404;
         return sendJson(res, status, { ok: false, reason: 'rota_nao_encontrada' }, cfg);
       } catch (err) {
@@ -1327,6 +1374,7 @@ function createServer(cfg = configFromEnv()) {
   });
   server.recargaStore = store;
   server.caktoClient = client;
+  server.pushinStore = pushinStore;
   return server;
 }
 if (require.main === module) {
@@ -1350,4 +1398,5 @@ module.exports = { PACKAGE, PACKAGES, packageById, resolvePackageId,
   processWebhook, reconcileOrphanWebhooks, validCallbackToken, validatePayer,
   missingPaymentConfig, createCaktoClient, createCharge, diagnoseOffers,
   sanitizeOffer, sanitizeCaktoError, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
-  verifySignature, caktoAmounts, balanceFor, checkoutUrl, createServer };
+  verifySignature, caktoAmounts, balanceFor, checkoutUrl, createServer,
+  pushin };

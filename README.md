@@ -235,3 +235,31 @@ respostas.
 - Pacote sem produto/oferta configurados (ex.: dia150 antes de criar o
   produto na Cakto) responde 503 `payment_not_activated` com os nomes
   das variáveis faltantes, sem quebrar o outro pacote.
+
+## PushinPay (2026-12-15)
+
+Integração preparada e testada com mock (`node test/pushinpay.test.js`, 20/20),
+sem token real e sem cobrança real. Nada no jogo oficial.
+
+- Pacotes: `dia150` = 150 diamantes / R$ 7,50; `dia300` = 300 / R$ 15,00
+  (confirmar preços com Lucas; diferem dos preços Cakto de teste).
+- Rotas: `POST /pushinpay/charges` {playerId, packageId, callbackToken?}
+  → copia-e-cola + QR base64; `POST /webhooks/pushinpay` (header
+  `x-pushinpay-token`, crédito idempotente uma única vez, valor conferido,
+  dados do pagador não gravados); `GET /pushinpay/status/:callbackToken`
+  (`?refresh=1` consulta a API respeitando o mínimo oficial de 1 min).
+- Variáveis no servidor TESTE (Guara): `PUSHINPAY_TOKEN` (painel PushinPay >
+  Configurações > Integração > Criar token; atenção ao controle de IP do
+  token — servidor tem IP dinâmico, gerar com IP liberado/`*`),
+  `PUSHINPAY_WEBHOOK_TOKEN` (valor do header customizado configurado no
+  painel, mesmo valor nos dois lugares), `PUSHINPAY_WEBHOOK_URL` (URL pública
+  deste serviço + `/webhooks/pushinpay`), `PUSHINPAY_API_BASE_URL`
+  (produção `https://api.pushinpay.com.br`; sandbox
+  `https://api-sandbox.pushinpay.com.br` só após liberação do suporte).
+- Store separada `pushinpay-store.json` ao lado de `RECARGA_STORE_FILE`
+  (volume `/data` na Guara).
+- Docs oficiais: https://pushinpay.com.br/llms.txt e
+  https://app.theneo.io/pushinpay/pix. Taxa pública citada R$ 0,35/venda,
+  mas a conta do Lucas exibiu R$ 0,45/venda e saque R$ 4,50 — vale a conta.
+- Não provado ainda: cobrança real, pagamento por outra pessoa, webhook
+  real, crédito no jogo, saque. Sandbox exige liberação do suporte.
