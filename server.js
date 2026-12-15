@@ -449,17 +449,68 @@ class Match {
   clampPlayerBounds(p, side) {
     if (p.x < CLAMP_X_MIN) { p.x = CLAMP_X_MIN; if (p.vx < 0) p.vx = 0; }
     if (p.x > CLAMP_X_MAX) { p.x = CLAMP_X_MAX; if (p.vx > 0) p.vx = 0; }
-    for (const post of POST_POINTS) {
-      const gx = post[0], gy = post[1];
-      let dx = p.x - gx, dy = p.y - gy;
-      const d = Math.hypot(dx, dy), min = POST_MIN_D;
-      if (d < min) {
-        if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
-        p.x = gx + dx * min; p.y = gy + dy * min;
-        const vn = p.vx * dx + p.vy * dy;
-        if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
+    // v3.20 golLateral320 (Lucas): postes E rede solidos p/ o
+    // jogador (laterais + fundo, NET_SEGS iguais aos da bola);
+    // nao atravessa o gol pelo lado/costas, boca livre. Espelho
+    // exato do resolvePlayerPosts do cliente (r=36, desliza sem
+    // quicar, 2 passadas p/ canto poste+rede).
+    // estado dentro/fora por gol: so muda cruzando o plano da
+    // boca entre os postes (espelho do cliente v3.20)
+    if (!p.inGoal320) {
+      p.inGoal320 = [false, false]; p._gx320 = p.x; p._gy320 = p.y;
+      for (let gi = 0; gi < 2; gi++) {
+        const mx = gi ? W : 0, bx = mx + (gi ? 1 : -1) * GOAL_DEPTH;
+        if ((gi ? p.x >= mx && p.x <= bx : p.x <= mx && p.x >= bx) &&
+            p.y > GY0 && p.y < GY1) p.inGoal320[gi] = true;
       }
     }
+    for (let gi = 0; gi < 2; gi++) {
+      if (p.y > GY0 && p.y < GY1) {
+        if (gi ? (p._gx320 < W && p.x >= W) : (p._gx320 > 0 && p.x <= 0))
+          p.inGoal320[gi] = true;
+        else if (gi ? (p._gx320 >= W && p.x < W) : (p._gx320 <= 0 && p.x > 0))
+          p.inGoal320[gi] = false;
+      }
+    }
+    for (let pass320 = 0; pass320 < 2; pass320++) {
+      for (const post of POST_POINTS) {
+        const gx = post[0], gy = post[1];
+        let dx = p.x - gx, dy = p.y - gy;
+        const d = Math.hypot(dx, dy), min = POST_MIN_D;
+        if (d < min) {
+          if (d < 0.001) { dx = gx === 0 ? 1 : -1; dy = 0; } else { dx /= d; dy /= d; }
+          p.x = gx + dx * min; p.y = gy + dy * min;
+          const vn = p.vx * dx + p.vy * dy;
+          if (vn < 0) { p.vx -= vn * dx; p.vy -= vn * dy; }
+        }
+      }
+      for (let gi = 0; gi < 2; gi++) {
+        for (const sg of NET_SEGS[gi]) {
+          const ex = sg[2] - sg[0], ey = sg[3] - sg[1];
+          const L2 = ex * ex + ey * ey || 1;
+          let t = ((p.x - sg[0]) * ex + (p.y - sg[1]) * ey) / L2;
+          t = clamp(t, 0, 1);
+          const cx = sg[0] + ex * t, cy = sg[1] + ey * t;
+          let nx = p.x - cx, ny = p.y - cy;
+          const d = Math.hypot(nx, ny);
+          if (d >= PLAYER_R) continue;
+          // normal sempre p/ o lado do estado (dentro/fora)
+          const L = Math.sqrt(L2); nx = -ey / L; ny = ex / L;
+          const ix = (gi ? W : 0) + (gi ? 1 : -1) * GOAL_DEPTH / 2 - (sg[0] + sg[2]) / 2;
+          const iy = H / 2 - (sg[1] + sg[3]) / 2;
+          if ((nx * ix + ny * iy < 0) === !!p.inGoal320[gi]) { nx = -nx; ny = -ny; }
+          p.x = cx + nx * PLAYER_R; p.y = cy + ny * PLAYER_R;
+          const vn = p.vx * nx + p.vy * ny;
+          if (vn < 0) { p.vx -= vn * nx; p.vy -= vn * ny; }
+        }
+      }
+    }
+    // v3.20 golLateral320: re-clamp X pos-segmentos (corredor
+    // atras do gol tem 23u rede->mureta; sem isto o empurrao
+    // da rede teleportaria o jogador p/ dentro no tick seguinte)
+    if (p.x < CLAMP_X_MIN) p.x = CLAMP_X_MIN;
+    if (p.x > CLAMP_X_MAX) p.x = CLAMP_X_MAX;
+    p._gx320 = p.x; p._gy320 = p.y;
     this.clampKickoff(p, side);
     if (p.y < CLAMP_Y_MIN) { p.y = CLAMP_Y_MIN; if (p.vy < 0) p.vy = 0; }
     if (p.y > CLAMP_Y_MAX) { p.y = CLAMP_Y_MAX; if (p.vy > 0) p.vy = 0; }
