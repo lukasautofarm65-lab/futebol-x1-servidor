@@ -1478,8 +1478,8 @@ const COSMETIC_CATALOG = {
   emoji_chorando: { type: 'emoji', coins: 250 },
   emoji_confuso: { type: 'emoji', coins: 300 },
   emoji_impressionado: { type: 'emoji', diamonds: 20 },
-  emoji_vitorioso: { type: 'emoji', diamonds: 30 },
-  emoji_especial: { type: 'emoji', diamonds: 45 },
+  emoji_vitorioso: { type: 'emoji', coins: 200 }, // v3.28 COMUM
+  emoji_especial: { type: 'emoji', coins: 200 }, // v3.28 COMUM
   emoji_mestre: { type: 'emoji', master: true }, // v3.27 exclusivo Mestre 2020+
   celeb_confetes: { type: 'celebration', free: true },
   celeb_fogos: { type: 'celebration', diamonds: 40 },

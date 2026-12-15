@@ -1,0 +1,2 @@
+'use strict';const assert=require('assert');const fs=require('fs');const path=require('path');const DB=path.join(__dirname,'ranked-data.json');const bak=fs.existsSync(DB)?fs.readFileSync(DB):null;const S=require('./server.js');let n=0;const ok=(c,m)=>{assert(c,m);n++;console.log('OK',m)};
+try{for(const id of ['emoji_vitorioso','emoji_especial']){const c=S.COSMETIC_CATALOG[id];ok(c&&c.type==='emoji'&&c.coins===200&&!c.diamonds,id+' COMUM 200 moedas servidor')}console.log(`\n${n}/${n} OK`)}finally{if(bak)fs.writeFileSync(DB,bak)}
