@@ -1705,7 +1705,7 @@ function newRecoveryCode() {
 }
 function emptyRankedDb() {
   return { players: {}, matches: {}, audit: [], reports: [], flags: [],
-           pendingNotices: {}, shopAudit: [] }; // v2.11 loja
+           pendingNotices: {}, shopAudit: [], clubs: {} }; // v2.11 loja, v2.50 clubes
 }
 function normalizePlayer(p, auditIn) {
   p.stats = Object.assign({ w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0,
@@ -1715,6 +1715,9 @@ function normalizePlayer(p, auditIn) {
   p.evolution = Array.isArray(p.evolution) ? p.evolution
     : [{ at: p.createdAt || Date.now(), points: p.points || 0 }];
   if (p.googleSub === undefined) p.googleSub = null;
+  // v2.50 clube: conta antiga nasce sem clube; existencia do
+  // clube e unicidade de membro sao validadas em normalizeClubs.
+  p.clubId = (typeof p.clubId === 'string' && p.clubId) ? p.clubId : null;
   if (p.emailVerified === undefined) p.emailVerified = false;
   if (p.email === undefined) p.email = null;
   if (!p.tokenIssuedAt) p.tokenIssuedAt = p.createdAt || Date.now();
@@ -1765,6 +1768,235 @@ function normalizePlayer(p, auditIn) {
               streak: nonNegInt(d.streak, 0) };
   return p;
 }
+
+// ---------- v2.50: ranking global + clubes ----------
+// Ranking apenas Global (sem pais/bandeira, decisao do Lucas).
+// Pontos do clube = soma transparente dos points reais dos
+// membros; gols do clube = soma de stats.gf dos membros. Um
+// jogador pertence a no maximo um clube. Nao altera pontos,
+// patentes, fisica, online nem matchmaking.
+const CLUB_SHIELDS = ['azul', 'ouro', 'vermelho', 'verde',
+  'roxo', 'preto', 'prata', 'ciano'];
+function validateClubName(name) {
+  if (typeof name !== 'string') return null;
+  const n = name.trim();
+  if (n.length < 3 || n.length > 24) return null;
+  // reutiliza a validacao existente (HTML/controle/ofensa)
+  return validateRankName(n) === n ? n : null;
+}
+function oldestClubMember(club) {
+  let best = null;
+  for (const m of club.members)
+    if (!best || m.joinedAt < best.joinedAt) best = m; // empate: ordem da lista
+  return best;
+}
+// Migracao/integridade de clubes no load: DB antigo sem clubs
+// ganha {}; clube invalido ou nome duplicado (case-insensitive)
+// cai; membro duplicado mantem o primeiro clube; clubId de
+// clube inexistente e limpo; dono ausente transfere p/ o membro
+// mais antigo; clube vazio e apagado.
+function normalizeClubs(db) {
+  if (!db.clubs || typeof db.clubs !== 'object' || Array.isArray(db.clubs))
+    db.clubs = {};
+  const claimed = new Map(); // playerId -> clubId (primeiro vence)
+  const seenNames = new Set();
+  for (const key of Object.keys(db.clubs)) {
+    const raw = db.clubs[key];
+    const name = (raw && typeof raw === 'object')
+      ? validateClubName(raw.name) : null;
+    if (!name || seenNames.has(name.toLowerCase())) {
+      delete db.clubs[key]; continue;
+    }
+    seenNames.add(name.toLowerCase());
+    const club = {
+      id: key, name,
+      shield: CLUB_SHIELDS.includes(raw.shield) ? raw.shield : 'azul',
+      ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : null,
+      createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : 0,
+      members: [],
+    };
+    const rawMembers = Array.isArray(raw.members) ? raw.members : [];
+    for (const m of rawMembers) {
+      const pid = (m && typeof m === 'object') ? m.id
+        : (typeof m === 'string' ? m : null);
+      if (!pid || !db.players[pid] || claimed.has(pid)) continue;
+      claimed.set(pid, key);
+      club.members.push({ id: pid,
+        joinedAt: (m && Number.isFinite(m.joinedAt)) ? m.joinedAt
+          : (club.createdAt || db.players[pid].createdAt || 0) });
+    }
+    db.clubs[key] = club;
+  }
+  // clubId apontando p/ clube existente sem estar na lista de
+  // membros: repara incluindo (se ainda nao esta em outro).
+  for (const pl of Object.values(db.players)) {
+    if (pl.clubId && db.clubs[pl.clubId] && !claimed.has(pl.id)) {
+      claimed.set(pl.id, pl.clubId);
+      db.clubs[pl.clubId].members.push(
+        { id: pl.id, joinedAt: pl.createdAt || 0 });
+    }
+  }
+  for (const key of Object.keys(db.clubs)) {
+    const club = db.clubs[key];
+    if (!club.members.length) { delete db.clubs[key]; continue; }
+    if (!club.members.some(m => m.id === club.ownerId))
+      club.ownerId = oldestClubMember(club).id;
+  }
+  for (const pl of Object.values(db.players)) {
+    const cid = claimed.get(pl.id);
+    pl.clubId = (cid && db.clubs[cid]) ? cid : null;
+  }
+  return db.clubs;
+}
+function clubsDb() {
+  if (!rankedDb.clubs || typeof rankedDb.clubs !== 'object' ||
+      Array.isArray(rankedDb.clubs)) rankedDb.clubs = {};
+  return rankedDb.clubs;
+}
+function clubOfPlayer(player) {
+  if (!player || !player.clubId) return null;
+  return clubsDb()[player.clubId] || null;
+}
+function clubTotals(club) {
+  let points = 0, goals = 0, members = 0;
+  for (const m of club.members) {
+    const pl = rankedDb.players[m.id];
+    if (!pl) continue;
+    members++;
+    points += pl.points || 0;
+    goals += (pl.stats && pl.stats.gf) || 0;
+  }
+  return { points, goals, members };
+}
+function clubView(club) {
+  if (!club) return null;
+  const t = clubTotals(club);
+  return { id: club.id, name: club.name, shield: club.shield,
+    ownerId: club.ownerId, members: t.members,
+    points: t.points, goals: t.goals };
+}
+const cmpRankName = (a, b) => {
+  const x = String(a.name).toLowerCase(), y = String(b.name).toLowerCase();
+  return x < y ? -1 : x > y ? 1 : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+};
+const statOf = (pl, k) => (pl.stats && pl.stats[k]) || 0;
+function clubEntry(row, position, me) {
+  const club = row.club;
+  return { position, id: club.id, name: club.name,
+    clubId: club.id, clubName: club.name, shield: club.shield,
+    skin: null, rankName: null, points: row.points,
+    goals: row.goals, value: row.points, members: row.members,
+    ownerId: club.ownerId, isMe: false,
+    isMyClub: !!(me && me.clubId === club.id) };
+}
+// Ordenacao de clubes: pontos (soma), gols (soma), membros, nome.
+function sortedClubEntries(me) {
+  return Object.values(clubsDb())
+    .map(club => Object.assign({ club }, clubTotals(club)))
+    .sort((a, b) => (b.points - a.points) || (b.goals - a.goals) ||
+      (b.members - a.members) || cmpRankName(a.club, b.club))
+    .map((row, i) => clubEntry(row, i + 1, me));
+}
+function playerRankEntry(pl, position, category, me, clubRowsById) {
+  const club = clubOfPlayer(pl);
+  const goals = statOf(pl, 'gf');
+  const crow = club ? clubRowsById.get(club.id) : null;
+  return { position, id: pl.id, name: pl.name,
+    clubId: club ? club.id : null,
+    clubName: club ? club.name : null,
+    shield: club ? club.shield : null,
+    skin: pl.equippedSkin || null,
+    rankName: rankNameFor(pl.points || 0),
+    points: pl.points || 0, goals,
+    value: category === 'goals' ? goals : (pl.points || 0),
+    members: crow ? crow.members : 0,
+    ownerId: club ? club.ownerId : null,
+    isMe: !!(me && me.id === pl.id),
+    isMyClub: !!(club && me && me.clubId === club.id) };
+}
+// Payload ranking_v250 calculado na hora (sem cache novo: nada
+// fica velho quando pontos/gols/clube mudam). me/myClub trazem
+// a posicao real mesmo fora da pagina pedida.
+function rankingV250Payload(category, offset, limit, me) {
+  const clubRows = sortedClubEntries(me);
+  const myClub = (me && me.clubId)
+    ? (clubRows.find(e => e.id === me.clubId) || null) : null;
+  if (category === 'clubs')
+    return { t: 'ranking_v250', category, total: clubRows.length,
+      offset, entries: clubRows.slice(offset, offset + limit),
+      me: myClub, myClub };
+  const players = Object.values(rankedDb.players).sort(
+    category === 'goals'
+      ? (a, b) => (statOf(b, 'gf') - statOf(a, 'gf')) ||
+          ((b.points || 0) - (a.points || 0)) ||
+          (statOf(b, 'w') - statOf(a, 'w')) || cmpRankName(a, b)
+      : (a, b) => ((b.points || 0) - (a.points || 0)) ||
+          (statOf(b, 'w') - statOf(a, 'w')) ||
+          (statOf(b, 'gf') - statOf(a, 'gf')) || cmpRankName(a, b));
+  const byClub = new Map(clubRows.map(e => [e.id, e]));
+  const all = players.map((pl, i) =>
+    playerRankEntry(pl, i + 1, category, me, byClub));
+  return { t: 'ranking_v250', category, total: all.length, offset,
+    entries: all.slice(offset, offset + limit),
+    me: me ? (all.find(e => e.id === me.id) || null) : null, myClub };
+}
+// Remove do clube sem salvar (quem chama persiste): dono saindo
+// transfere p/ o membro mais antigo; clube vazio e apagado.
+function removePlayerFromClub(player) {
+  const club = clubOfPlayer(player);
+  player.clubId = null;
+  if (!club) return null;
+  club.members = club.members.filter(m => m.id !== player.id);
+  if (!club.members.length) { delete clubsDb()[club.id]; return club; }
+  if (club.ownerId === player.id)
+    club.ownerId = oldestClubMember(club).id;
+  return club;
+}
+function createClub(player, name, shield) {
+  if (clubOfPlayer(player))
+    return { ok: false, club: null,
+      error: 'Você já está em um clube. Saia dele antes de criar outro.' };
+  const validName = validateClubName(name);
+  if (!validName)
+    return { ok: false, club: null,
+      error: 'Nome de clube inválido: use de 3 a 24 caracteres, sem < ou >.' };
+  if (!CLUB_SHIELDS.includes(shield))
+    return { ok: false, club: null, error: 'Escudo de clube inválido.' };
+  for (const c of Object.values(clubsDb()))
+    if (c.name.toLowerCase() === validName.toLowerCase())
+      return { ok: false, club: null,
+        error: 'Já existe um clube com esse nome.' };
+  let id;
+  do { id = 'c_' + crypto.randomBytes(9).toString('base64url'); }
+  while (clubsDb()[id]);
+  const now = Date.now();
+  const club = { id, name: validName, shield, ownerId: player.id,
+    createdAt: now, members: [{ id: player.id, joinedAt: now }] };
+  clubsDb()[id] = club;
+  player.clubId = id;
+  saveRankedDb(); // v2.50 mutacao de clube persiste sincrona
+  return { ok: true, error: null, club };
+}
+function joinClub(player, clubId) {
+  if (clubOfPlayer(player))
+    return { ok: false, club: null,
+      error: 'Você já está em um clube. Saia dele antes de entrar em outro.' };
+  const club = clubsDb()[String(clubId || '')] || null;
+  if (!club)
+    return { ok: false, club: null, error: 'Clube não encontrado.' };
+  club.members.push({ id: player.id, joinedAt: Date.now() });
+  player.clubId = club.id;
+  saveRankedDb(); // v2.50
+  return { ok: true, error: null, club };
+}
+function leaveClub(player) {
+  if (!clubOfPlayer(player))
+    return { ok: false, club: null, error: 'Você não está em nenhum clube.' };
+  const club = removePlayerFromClub(player);
+  saveRankedDb(); // v2.50
+  return { ok: true, error: null, club };
+}
+
 // load/save isolados: trocar por banco depois nao toca o resto.
 function loadRankedDb() {
   const candidates = [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1',
@@ -1777,6 +2009,7 @@ function loadRankedDb() {
       const out = Object.assign(emptyRankedDb(), db);
       if (!Array.isArray(out.shopAudit)) out.shopAudit = []; // v2.11
       for (const id of Object.keys(out.players)) normalizePlayer(out.players[id], out.shopAudit);
+      normalizeClubs(out); // v2.50 migracao/integridade de clubes
       if (file !== RANKED_DATA_FILE)
         console.log('ranqueado: arquivo principal ilegivel, recuperado de', file);
       return out;
@@ -1973,6 +2206,7 @@ function isOnline(accountId) {
 }
 function profileOf(player) {
   grantAchievementSkins(player); // v2.11 idempotente (auth/perfil)
+  const myClubProfile = clubOfPlayer(player); // v2.50
   const idx = rankIdxFor(player.points);
   const next = RANKS[idx + 1] || null;
   const s = player.stats;
@@ -1982,6 +2216,10 @@ function profileOf(player) {
     rankIdx: idx, rankName: RANKS[idx].name,
     nextRankName: next ? next.name : null, nextAt: next ? next.min : null,
     position: positionOf(player.id),
+    // v2.50 clube (null sem clube)
+    clubId: myClubProfile ? myClubProfile.id : null,
+    clubName: myClubProfile ? myClubProfile.name : null,
+    clubShield: myClubProfile ? myClubProfile.shield : null,
     stats: { w: s.w, d: s.d, l: s.l, played, gf: s.gf, ga: s.ga,
       winRate: played ? +(s.w / played).toFixed(4) : 0,
       streak: s.streak, bestStreak: s.bestStreak,
@@ -3233,6 +3471,7 @@ function handleRankMessage(client, msg) {
       // processar; casual so libera a sala)
       for (const c of [...clients])
         if (c.accountId === id && c.room) leaveRoom(c);
+      removePlayerFromClub(player); // v2.50 sem membro fantasma
       delete rankedDb.players[id];
       delete rankedDb.pendingNotices[id];
       if (player.googleSub) googleSubIndex.delete(player.googleSub);
@@ -3247,6 +3486,41 @@ function handleRankMessage(client, msg) {
       saveRankedDb(); // v2.27 CRITICO: exclusao definitiva sincrona
       console.log('ranqueado: conta excluida pelo jogador', id);
       return wsSend(client.socket, { t: 'rank_account_deleted' });
+    }
+    case 'ranking_v250': { // v2.50 ranking global players/clubs/goals
+      const player = requirePlayer(client);
+      if (!player) return;
+      const category = String(msg.category || '');
+      if (!['players', 'clubs', 'goals'].includes(category))
+        return rankError(client, 'invalid_category',
+          'Categoria de ranking inválida.');
+      const offRaw = Number(msg.offset);
+      const offset = Number.isFinite(offRaw)
+        ? Math.max(0, Math.floor(offRaw)) : 0;
+      const limRaw = Number(msg.limit);
+      const limit = (msg.limit !== undefined && msg.limit !== null &&
+          Number.isFinite(limRaw))
+        ? Math.min(50, Math.max(1, Math.floor(limRaw))) : 50;
+      return wsSend(client.socket,
+        rankingV250Payload(category, offset, limit, player));
+    }
+    case 'club_create': case 'club_join': case 'club_leave': { // v2.50
+      const player = client.accountId
+        ? rankedDb.players[client.accountId] : null;
+      if (!player)
+        return wsSend(client.socket, { t: 'club_result', ok: false,
+          error: 'Entre na sua conta primeiro.',
+          profile: null, club: null });
+      const r = msg.t === 'club_create'
+        ? createClub(player, msg.name, msg.shield)
+        : msg.t === 'club_join' ? joinClub(player, msg.clubId)
+        : leaveClub(player);
+      return wsSend(client.socket, { t: 'club_result', ok: r.ok,
+        error: r.error, profile: profileOf(player),
+        // sucesso: clube atual (null apos sair); erro: clube
+        // atual do jogador, se tiver um
+        club: r.ok && msg.t !== 'club_leave' ? clubView(r.club)
+          : r.ok ? null : clubView(clubOfPlayer(player)) });
     }
     case 'rank_leaderboard': {
       const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
@@ -4067,7 +4341,8 @@ server.on('upgrade', (req, socket) => {
     // v2.29: chat_* tambem nao renomeia (nickname do servidor,
     // anti-spoof: msg.name numa mensagem de chat e ignorado).
     if (msg.name && !msg.t.startsWith('rank_') &&
-        !msg.t.startsWith('chat_')) {
+        !msg.t.startsWith('chat_') &&
+        !msg.t.startsWith('club_')) { // v2.50 name = nome do clube
       const rawName = String(msg.name).slice(0, 24);
       const cleanName = maskProfanity(rawName);
       if (cleanName !== rawName)
@@ -4212,6 +4487,8 @@ server.on('upgrade', (req, socket) => {
       case 'rank_friend_add': case 'rank_friend_remove':
       case 'rank_block': case 'rank_unblock':
       case 'rank_delete_account':
+      case 'ranking_v250': // v2.50
+      case 'club_create': case 'club_join': case 'club_leave':
         Promise.resolve(handleRankMessage(client, msg))
           .catch(e => console.error('rank:', e.message));
         break;
@@ -4292,6 +4569,9 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   WALLET_FLOOR, applyWalletFloor,
+  // v2.50 ranking/clubes (teste)
+  CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
+  rankingV250Payload,
   rankedDb: () => rankedDb, Match, ACTION_R, COLLISION_R,
   CLAIM_PENDING_MS, ACTION_HISTORY_MS, ACTION_HISTORY_MAX, // v2.48 fisica = offline
   // v2.27 performance (teste unitario/integracao)
