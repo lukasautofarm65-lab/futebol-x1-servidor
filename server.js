@@ -830,23 +830,29 @@ class Match {
                              tick: this.tick, at: Date.now() });
       const nextKoSide = 1 - scorer; // quem sofreu o gol sai
       let scorerCelebration = 'celeb_confetes';
+      let scorerPortal = null; // v3.32 portal332: so quem fez o gol
       try {
         const acc = this.clients[scorer] && this.clients[scorer].accountId;
         const prof = acc && typeof rankedDb !== 'undefined' ? rankedDb.players[acc] : null;
         const eq = prof && prof.equippedCosmetics && prof.equippedCosmetics.celebration;
         if (eq && COSMETIC_CATALOG[eq] && COSMETIC_CATALOG[eq].type === 'celebration')
           scorerCelebration = eq;
+        const pq = prof && prof.equippedCosmetics && prof.equippedCosmetics.portal;
+        if (pq && COSMETIC_CATALOG[pq] && COSMETIC_CATALOG[pq].type === 'portal')
+          scorerPortal = pq;
       } catch (_) {}
       this.ball.vx = 0; this.ball.vy = 0;
       this.goalSeq = { state: 'CELEBRATING', scorer, koSide: nextKoSide,
-        celebration: scorerCelebration, golden: this.goldenGoal,
+        celebration: scorerCelebration, portal: scorerPortal,
+        golden: this.goldenGoal,
         t: 2.0, ballX: this.ball.x, ballY: this.ball.y };
       for (const p of this.players) {
         p.kickArmed = false;
         p.pendingKickClaim = null; p.pendingPassClaim = null;
       }
       this.broadcast({ t: 'goal', scorer, score: this.score, koSide: nextKoSide,
-                       celebration: scorerCelebration, celebDur: 2.0,
+                       celebration: scorerCelebration, portal: scorerPortal,
+                       celebDur: 2.0,
                        ball: { x: +this.ball.x.toFixed(1), y: +this.ball.y.toFixed(1), vx: 0, vy: 0 },
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
       this.broadcastState(true); // gol: goalSeq imediato p/ reconexao
@@ -1030,7 +1036,8 @@ class Match {
                                          ack: p.ack || 0 })),
       goalSeq: this.goalSeq ? { scorer: this.goalSeq.scorer,
         t: +Math.max(0, this.goalSeq.t).toFixed(2),
-        celebration: this.goalSeq.celebration, golden: this.goalSeq.golden,
+        celebration: this.goalSeq.celebration,
+        portal: this.goalSeq.portal || null, golden: this.goalSeq.golden,
         koSide: this.goalSeq.koSide,
         ball: { x: +this.goalSeq.ballX.toFixed(1), y: +this.goalSeq.ballY.toFixed(1) } } : null,
       score: this.score });
@@ -4149,7 +4156,7 @@ function joinRoom(client, room, viaCode) {
 function loadoutOf(client) {
   const pl = client && client.accountId
     ? rankedDb.players[client.accountId] : null;
-  if (!pl) return { skin: null, ball: null, trail: null, emoji: null };
+  if (!pl) return { skin: null, ball: null, trail: null, emoji: null, portal: null }; // v3.32 portal332
   normalizeCosmetics(pl);
   const eq = pl.equippedCosmetics || {};
   const valid = (type, id) => (id && COSMETIC_CATALOG[id] &&
@@ -4158,7 +4165,8 @@ function loadoutOf(client) {
     skin: (pl.equippedSkin && SKIN_CATALOG[pl.equippedSkin] &&
       pl.skinsOwned.includes(pl.equippedSkin)) ? pl.equippedSkin : null,
     ball: valid('ball', eq.ball), trail: valid('trail', eq.trail),
-    emoji: valid('emoji', eq.emoji) };
+    emoji: valid('emoji', eq.emoji),
+    portal: valid('portal', eq.portal) }; // v3.32 portal332
 }
 const MATCH_EMOJIS = ['😂','🔥','👏','😱','❤️','⚽'];
 function handleMatchEmoji(client, msg) {
