@@ -1480,6 +1480,7 @@ const COSMETIC_CATALOG = {
   emoji_impressionado: { type: 'emoji', diamonds: 20 },
   emoji_vitorioso: { type: 'emoji', diamonds: 30 },
   emoji_especial: { type: 'emoji', diamonds: 45 },
+  emoji_mestre: { type: 'emoji', master: true }, // v3.27 exclusivo Mestre 2020+
   celeb_confetes: { type: 'celebration', free: true },
   celeb_fogos: { type: 'celebration', diamonds: 40 },
   celeb_explosao: { type: 'celebration', diamonds: 45 },
@@ -1540,12 +1541,17 @@ function normalizeCosmetics(p) {
     : [];
   for (const [id, c] of Object.entries(COSMETIC_CATALOG))
     if (c.free && !owned.includes(id)) owned.push(id);
-  // v3.08 banner Mestre: desbloqueia so com 2020+ pts
-  if ((p.points || 0) >= 2020 && !owned.includes('banner_mestre'))
-    owned.push('banner_mestre');
-  if ((p.points || 0) < 2020 && p.equippedCosmetics &&
-      p.equippedCosmetics.banner === 'banner_mestre')
-    p.equippedCosmetics.banner = 'banner_botafogo';
+  // v3.08 banner Mestre + v3.27 emoji Mestre: so 2020+ pts
+  if ((p.points || 0) >= 2020) {
+    if (!owned.includes('banner_mestre')) owned.push('banner_mestre');
+    if (!owned.includes('emoji_mestre')) owned.push('emoji_mestre');
+  }
+  if ((p.points || 0) < 2020 && p.equippedCosmetics) {
+    if (p.equippedCosmetics.banner === 'banner_mestre')
+      p.equippedCosmetics.banner = 'banner_botafogo';
+    if (p.equippedCosmetics.emoji === 'emoji_mestre')
+      p.equippedCosmetics.emoji = null;
+  }
   p.cosmeticsOwned = owned;
   const eq = (p.equippedCosmetics &&
     typeof p.equippedCosmetics === 'object')
@@ -3630,7 +3636,7 @@ function handleRankMessage(client, msg) {
       if (cat.master) {
         if ((player.points || 0) < 2020)
           return rankError(client, 'item_master_only',
-            'Banner exclusivo de quem alcança Mestre (2.020 pts).');
+            'Item exclusivo de quem alcança Mestre (2.020 pts).');
         if (!player.cosmeticsOwned.includes(item))
           player.cosmeticsOwned.push(item); // v3.15 sem equipar
         scheduleSaveRankedDb();
@@ -3687,7 +3693,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'item_unknown', 'Item desconhecido.');
       if (cat.master && (player.points || 0) < 2020)
         return rankError(client, 'item_master_only',
-          'Banner exclusivo de quem alcança Mestre (2.020 pts).');
+          'Item exclusivo de quem alcança Mestre (2.020 pts).');
       if (!player.cosmeticsOwned.includes(item))
         return rankError(client, 'item_not_owned',
           'Você ainda não tem esse item.');
@@ -4430,6 +4436,13 @@ function sendChatGlobalHistory(client) {
     online: lobbyOnlineCount(),
     total: clients.size, maxLen: CHAT_MAX_LEN });
 }
+// v3.27: coroa solta = emoji Mestre Supremo; so quem tem
+// 2.020+ pts pode mandar (anti-spoof do exclusivo).
+function canSendMasterEmoji327(client) {
+  const pl = client && client.accountId
+    ? rankedDb.players[client.accountId] : null;
+  return !!pl && (pl.points || 0) >= 2020;
+}
 function handleChatGlobal(client, msg) {
   if (!client.helloed)
     return chatError(client, 'global', 'need_hello',
@@ -4438,7 +4451,11 @@ function handleChatGlobal(client, msg) {
     return chatError(client, 'global', 'not_in_lobby',
       'O chat global é só do lobby. Na sala, use o chat da partida.');
   const text = sanitizeChatText(client, 'global', msg.text);
-  if (text == null || !chatRateOk(client, 'global', text)) return;
+  if (text == null) return;
+  if (text === '👑' && !canSendMasterEmoji327(client))
+    return chatError(client, 'global', 'master_only',
+      'Emoji exclusivo de quem alcança Mestre (2.020 pts).');
+  if (!chatRateOk(client, 'global', text)) return;
   const entry = Object.assign({ id: ++lobbyChatSeq, ts: Date.now(),
     name: client.name, text, fromId: client.accountId || null },
     chatSkinBanner325(client.accountId)); // v3.25 skin+banner
@@ -4515,7 +4532,11 @@ function handleChatMatch(client, msg) {
     return chatError(client, 'match', 'not_in_match',
       'O chat da partida é só para quem está na sala.');
   const text = sanitizeChatText(client, 'match', msg.text);
-  if (text == null || !chatRateOk(client, 'match', text)) return;
+  if (text == null) return;
+  if (text === '👑' && !canSendMasterEmoji327(client))
+    return chatError(client, 'match', 'master_only',
+      'Emoji exclusivo de quem alcança Mestre (2.020 pts).');
+  if (!chatRateOk(client, 'match', text)) return;
   const hist = roomChat(room); // inicializa antes do id
   const entry = { id: (room.chatSeq = (room.chatSeq || 0) + 1), ts: Date.now(),
     name: client.name, side: room.players.indexOf(client), text,
@@ -5065,6 +5086,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   // v2.29 chat (teste)
   CHAT_MAX_LEN, CHAT_HISTORY_MAX, lobbyChat: () => lobbyChat.slice(),
   handleChatGlobal, sendChatGlobalHistory, chatSkinBanner325, // v3.25 (teste)
+  canSendMasterEmoji327, handleChatMatch, // v3.27 emoji Mestre (teste)
   chatPresenceTick,
   perfState: () => ({ saveDirty, saveWriting, lastBakAt,
     roomsDirty, roomsLastFlush,
