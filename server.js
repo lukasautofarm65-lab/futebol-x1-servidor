@@ -1467,6 +1467,7 @@ const COSMETIC_CATALOG = {
   ball_futurista: { type: 'ball', coins: 900 },
   ball_cosmica: { type: 'ball', diamonds: 80 },
   ball_edicao: { type: 'ball', diamonds: 110 },
+  ball_mestre: { type: 'ball', master: true }, // v3.33 Mestre 2020+
   trail_fumaca: { type: 'trail', coins: 300 },
   trail_fogo: { type: 'trail', diamonds: 40 },
   trail_eletrica: { type: 'trail', diamonds: 40 },
@@ -1477,6 +1478,7 @@ const COSMETIC_CATALOG = {
   trail_dourada: { type: 'trail', diamonds: 60 },
   trail_cosmica: { type: 'trail', diamonds: 75 },
   trail_diamantes: { type: 'trail', diamonds: 90 },
+  trail_mestre: { type: 'trail', master: true }, // v3.33
   emoji_feliz: { type: 'emoji', coins: 150 },
   emoji_raivoso: { type: 'emoji', coins: 200 },
   emoji_surpreso: { type: 'emoji', coins: 200 },
@@ -1496,12 +1498,14 @@ const COSMETIC_CATALOG = {
   celeb_dourada: { type: 'celebration', diamonds: 65 },
   celeb_cosmica: { type: 'celebration', diamonds: 80 },
   celeb_lendaria: { type: 'celebration', diamonds: 100 },
+  celeb_mestre: { type: 'celebration', master: true }, // v3.33
   portal_azul: { type: 'portal', coins: 700 },
   portal_roxo: { type: 'portal', diamonds: 40 },
   portal_cosmico: { type: 'portal', diamonds: 70 },
   portal_fogo: { type: 'portal', diamonds: 50 },
   portal_eletrico: { type: 'portal', diamonds: 50 },
   portal_dourado: { type: 'portal', diamonds: 85 },
+  portal_mestre: { type: 'portal', master: true }, // v3.33
   // v3.05 banners equipaveis (2 por raridade): fundo do nome no
   // lobby, perfil, perfil publico e linha do ranking global.
   banner_botafogo: { type: 'banner', free: true }, // Botafogo COMUM
@@ -1548,16 +1552,20 @@ function normalizeCosmetics(p) {
     : [];
   for (const [id, c] of Object.entries(COSMETIC_CATALOG))
     if (c.free && !owned.includes(id)) owned.push(id);
-  // v3.08 banner Mestre + v3.27 emoji Mestre: so 2020+ pts
+  // v3.08/v3.27/v3.33 exclusivos Mestre: so 2020+ pts
+  const MASTER_COSMETICS333 = ['banner_mestre', 'emoji_mestre',
+    'ball_mestre', 'trail_mestre', 'celeb_mestre', 'portal_mestre'];
   if ((p.points || 0) >= 2020) {
-    if (!owned.includes('banner_mestre')) owned.push('banner_mestre');
-    if (!owned.includes('emoji_mestre')) owned.push('emoji_mestre');
-  }
-  if ((p.points || 0) < 2020 && p.equippedCosmetics) {
-    if (p.equippedCosmetics.banner === 'banner_mestre')
-      p.equippedCosmetics.banner = 'banner_botafogo';
-    if (p.equippedCosmetics.emoji === 'emoji_mestre')
-      p.equippedCosmetics.emoji = null;
+    for (const id of MASTER_COSMETICS333)
+      if (!owned.includes(id)) owned.push(id);
+  } else if (p.equippedCosmetics) {
+    // caiu de Mestre: desequipa exclusivos (normalize abaixo
+    // tambem barra, pois owned nao concede sem 2020+)
+    for (const type of COSMETIC_TYPES) {
+      const id = p.equippedCosmetics[type];
+      if (id && COSMETIC_CATALOG[id] && COSMETIC_CATALOG[id].master)
+        p.equippedCosmetics[type] = COSMETIC_DEFAULTS[type];
+    }
   }
   p.cosmeticsOwned = owned;
   const eq = (p.equippedCosmetics &&
@@ -3121,6 +3129,7 @@ function sendAuthOk(client, player, extra) {
         opponentSkin: (opp && SKIN_CATALOG[opp.equippedSkin])
           ? opp.equippedSkin : null,
         opponentLoadout: loadoutOf(room.players[1 - i]),
+        ballId: room.match.ballId || null, // v3.33
         score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
         seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
@@ -4099,6 +4108,7 @@ function joinRoom(client, room, viaCode) {
           opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
           opponentSkin: loadoutOf(room.players[1 - i]).skin,
           opponentLoadout: loadoutOf(room.players[1 - i]),
+        ballId: room.match.ballId || null, // v3.33
           roomId: room.id, resumed: true, koSide: room.match.koSide,
           koLeftMs: room.match.koLeftMs(),
           ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
@@ -4153,6 +4163,19 @@ function joinRoom(client, room, viaCode) {
 // v2.55: loadout cosmetico validado p/ o oponente ver a skin
 // real (e bola/rastro/emoji equipados) na partida. So IDs do
 // catalogo e possuido/equipped; cliente antigo ignora os campos.
+// v3.33 bola ranqueada: visivel pros dois = mais rara entre
+// os jogadores (mitica>lendaria>epica>rara>comum). Servidor
+// decide a partir do equipado validado (posse + 2020+ Mestre).
+const BALL_RARITY333 = { ball_arena: 0, ball_classica: 0,
+  ball_futurista: 1, ball_tecnologica: 1, ball_flamejante: 2,
+  ball_eletrica: 2, ball_espacial: 2, ball_dourada: 3,
+  ball_lendaria: 3, ball_cosmica: 4, ball_edicao: 4,
+  ball_mestre: 4 };
+function rankedBall333(a, b) {
+  const ba = loadoutOf(a).ball || 'ball_arena';
+  const bb = loadoutOf(b).ball || 'ball_arena';
+  return (BALL_RARITY333[bb] || 0) > (BALL_RARITY333[ba] || 0) ? bb : ba;
+}
 function loadoutOf(client) {
   const pl = client && client.accountId
     ? rankedDb.players[client.accountId] : null;
@@ -4206,11 +4229,12 @@ function startRoomMatch(room) {
         opponentPoints: room.ranked.pointsAtStart[1 - side],
         opponentId: room.ranked.ids[1 - side] } : {};
   const loadA = loadoutOf(a), loadB = loadoutOf(b);
+  m.ballId = room.ranked ? rankedBall333(a, b) : null; // v3.33
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
-    opponentSkin: loadB.skin, opponentLoadout: loadB,
+    opponentSkin: loadB.skin, opponentLoadout: loadB, ballId: m.ballId,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
-    opponentSkin: loadA.skin, opponentLoadout: loadA,
+    opponentSkin: loadA.skin, opponentLoadout: loadA, ballId: m.ballId,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
@@ -5095,6 +5119,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   CHAT_MAX_LEN, CHAT_HISTORY_MAX, lobbyChat: () => lobbyChat.slice(),
   handleChatGlobal, sendChatGlobalHistory, chatSkinBanner325, // v3.25 (teste)
   canSendMasterEmoji327, handleChatMatch, // v3.27 emoji Mestre (teste)
+  BALL_RARITY333, rankedBall333, loadoutOf, // v3.33 (teste)
   chatPresenceTick,
   perfState: () => ({ saveDirty, saveWriting, lastBakAt,
     roomsDirty, roomsLastFlush,
