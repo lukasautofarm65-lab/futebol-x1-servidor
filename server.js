@@ -1377,7 +1377,7 @@ function migrateLegacySkins(player, auditIn) {
 // direto (sem bau aleatorio). Diamantes com dinheiro real NAO
 // existem: a categoria no cliente e vitrine bloqueada (EM BREVE),
 // sem handler de compra aqui.
-const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal'];
+const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal', 'banner'];
 const COSMETIC_CATALOG = {
   ball_arena: { type: 'ball', free: true },
   ball_classica: { type: 'ball', coins: 250 },
@@ -1424,9 +1424,22 @@ const COSMETIC_CATALOG = {
   portal_fogo: { type: 'portal', diamonds: 50 },
   portal_eletrico: { type: 'portal', diamonds: 50 },
   portal_dourado: { type: 'portal', diamonds: 85 },
+  // v3.05 banners equipaveis (2 por raridade): fundo do nome no
+  // lobby, perfil, perfil publico e linha do ranking global.
+  banner_arena: { type: 'banner', free: true },
+  banner_azul: { type: 'banner', coins: 300 },
+  banner_gramado: { type: 'banner', coins: 600 },
+  banner_neon: { type: 'banner', diamonds: 30 },
+  banner_fogo: { type: 'banner', diamonds: 45 },
+  banner_eletrico: { type: 'banner', diamonds: 45 },
+  banner_ouro: { type: 'banner', diamonds: 65 },
+  banner_campeao: { type: 'banner', diamonds: 80 },
+  banner_cosmico: { type: 'banner', diamonds: 90 },
+  banner_supremo: { type: 'banner', diamonds: 110 },
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
-  emoji: null, celebration: 'celeb_confetes', portal: null };
+  emoji: null, celebration: 'celeb_confetes', portal: null,
+  banner: 'banner_arena' };
 function cosmeticPrice(item) {
   const c = COSMETIC_CATALOG[item];
   if (!c || c.free) return null;
@@ -1919,6 +1932,7 @@ function playerRankEntry(pl, position, category, me, clubRowsById) {
     clubName: club ? club.name : null,
     shield: club ? club.shield : null,
     skin: pl.equippedSkin || null,
+    banner: (pl.equippedCosmetics && pl.equippedCosmetics.banner) || 'banner_arena',
     rankName: rankNameFor(pl.points || 0),
     points: pl.points || 0, goals,
     value: category === 'goals' ? goals : (pl.points || 0),
@@ -2586,6 +2600,11 @@ function removeFromQueue(client, notifyCancelled) {
   }
 }
 function pairRankedPlayers(entryA, entryB) {
+  // v3.05: lado totalmente aleatorio e equilibrado (50/50) na
+  // ranqueada — quem entrou primeiro na fila nao fica mais sempre
+  // de azul (lado 0). O sorteio troca a ordem antes de montar a
+  // sala, entao players/ids/pontos/skins seguem alinhados por lado.
+  if (crypto.randomInt(2) === 1) { const t = entryA; entryA = entryB; entryB = t; }
   const pairedAt = Date.now(); // v2.04: espera real p/ estimativa
   for (const e of [entryA, entryB]) {
     recentQueueWaits.push(Math.max(0, pairedAt - e.joinedAt));
@@ -3062,6 +3081,7 @@ function publicProfileOf(target, me) {
     clubShield: club ? club.shield : null,
     equippedSkin: (target.equippedSkin && SKIN_CATALOG[target.equippedSkin])
       ? target.equippedSkin : null,
+    banner: (target.equippedCosmetics && target.equippedCosmetics.banner) || 'banner_arena',
     friendCode: target.id,
     xp: target.xp || 0,
     stats: pack(st), casualStats: pack(cs),
