@@ -1712,6 +1712,10 @@ function normalizePlayer(p, auditIn) {
     bestStreak: 0, peakPoints: p.points || 0 }, p.stats || {});
   p.achievements = p.achievements || {};
   p.history = Array.isArray(p.history) ? p.history : [];
+  // v2.68 perfil: stats casuais online + historico recente unificado
+  p.casualStats = Object.assign({ w: 0, d: 0, l: 0, gf: 0, ga: 0,
+    streak: 0, bestStreak: 0 }, p.casualStats || {});
+  p.recentMatches = Array.isArray(p.recentMatches) ? p.recentMatches : [];
   p.evolution = Array.isArray(p.evolution) ? p.evolution
     : [{ at: p.createdAt || Date.now(), points: p.points || 0 }];
   if (p.googleSub === undefined) p.googleSub = null;
@@ -2149,7 +2153,9 @@ function createAccount(name, google) {
     emailVerified: !!(google && google.emailVerified),
     email: google && google.emailVerified ? google.email : null,
     stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
-    achievements: {}, history: [], evolution: [{ at: now, points: 0 }],
+    casualStats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0 },
+    achievements: {}, history: [], recentMatches: [],
+    evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
     skinsOwned: [STARTER_SKIN], equippedSkin: STARTER_SKIN,
     cosmeticsOwned: ['ball_arena', 'celeb_confetes'],
@@ -2234,7 +2240,17 @@ function profileOf(player) {
       peakPoints: s.peakPoints, peakRankName: rankNameFor(s.peakPoints) },
     achievements: ACHIEVEMENTS.map(a => ({ id: a.id, name: a.name, desc: a.desc,
       unlockedAt: player.achievements[a.id] || null })),
-    history: player.history.slice().reverse(),
+    history: player.history.slice().reverse().map(h => Object.assign({}, h, {
+      oppSkin: h.oppSkin ||
+        (rankedDb.players[h.oppId] || {}).equippedSkin || null })),
+    // v2.68 perfil: casual online + recentes unificado
+    casualStats: (() => { const cs = player.casualStats ||
+      { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0 };
+      const played = cs.w + cs.d + cs.l;
+      return { w: cs.w, d: cs.d, l: cs.l, played, gf: cs.gf, ga: cs.ga,
+        winRate: played ? +(cs.w / played).toFixed(4) : 0,
+        streak: cs.streak, bestStreak: cs.bestStreak }; })(),
+    recentMatches: (player.recentMatches || []).slice().reverse(),
     evolution: player.evolution,
     createdAt: player.createdAt,
     googleLinked: !!player.googleSub,
@@ -2403,11 +2419,19 @@ function applyRankedMatch(matchId) {
     s.gf += rec.score[i]; s.ga += rec.score[1 - i];
     s.peakPoints = Math.max(s.peakPoints, after);
     grantAchievementSkins(p); // v2.11: meta batida na partida
+    const oppSkin = (rec.skinsAtStart && rec.skinsAtStart[1 - i]) ||
+      opp.equippedSkin || null;
     p.history.push({ matchId, oppId: opp.id,
       oppName: (rec.namesAtStart && rec.namesAtStart[1 - i]) || opp.name,
       oppRankName: (rec.ranksAtStart && rec.ranksAtStart[1 - i]) || rankNameFor(opp.points),
+      oppSkin,
       score: [rec.score[i], rec.score[1 - i]], result, at,
       before, delta, after, reason: rec.reason });
+    pushRecentMatch(p, { matchId, mode: 'ranked',
+      oppId: opp.id,
+      oppName: (rec.namesAtStart && rec.namesAtStart[1 - i]) || opp.name,
+      oppRankName: (rec.ranksAtStart && rec.ranksAtStart[1 - i]) || rankNameFor(opp.points),
+      oppSkin, score: [rec.score[i], rec.score[1 - i]], result, at, delta });
     p.evolution.push({ at, points: after });
     rankedDb.audit.push({ playerId: p.id, matchId, before, after, delta,
       reason: rec.reason, at,
@@ -2452,6 +2476,47 @@ function applyRankedMatch(matchId) {
   saveRankedDb();
   return true;
 }
+// v2.68 perfil: historico recente unificado (ranqueada + online)
+function pushRecentMatch(player, entry) {
+  if (!Array.isArray(player.recentMatches)) player.recentMatches = [];
+  if (player.recentMatches.some(h => h.matchId === entry.matchId)) return;
+  player.recentMatches.push(entry);
+  if (player.recentMatches.length > 30)
+    player.recentMatches = player.recentMatches.slice(-30);
+}
+// v2.68: fim de partida online casual (sala/convite) entre 2 contas:
+// registra casualStats + recentMatches. Nao mexe em pontos/moedas.
+function recordCasualMatch(room, score, reason) {
+  if (room.ranked || room._casualRecorded) return;
+  const [a, b] = room.players;
+  if (!a || !b || !a.accountId || !b.accountId ||
+      a.accountId === b.accountId) return;
+  const pa = rankedDb.players[a.accountId];
+  const pb = rankedDb.players[b.accountId];
+  if (!pa || !pb) return;
+  room._casualRecorded = true;
+  const at = Date.now();
+  const matchId = 'c_' + room.id + '_' + at.toString(36);
+  const players = [pa, pb], clients = [a, b];
+  for (let i = 0; i < 2; i++) {
+    const p = players[i], opp = players[1 - i];
+    const result = score[i] === score[1 - i] ? 'draw'
+      : score[i] > score[1 - i] ? 'win' : 'loss';
+    normalizePlayer(p);
+    const cs = p.casualStats;
+    if (result === 'win') { cs.w++; cs.streak = cs.streak > 0 ? cs.streak + 1 : 1; }
+    else if (result === 'loss') { cs.l++; cs.streak = cs.streak < 0 ? cs.streak - 1 : -1; }
+    else { cs.d++; cs.streak = 0; }
+    cs.bestStreak = Math.max(cs.bestStreak, cs.streak);
+    cs.gf += score[i]; cs.ga += score[1 - i];
+    pushRecentMatch(p, { matchId, mode: 'online', oppId: opp.id,
+      oppName: clients[1 - i].name || opp.name,
+      oppRankName: rankNameFor(opp.points),
+      oppSkin: opp.equippedSkin || null,
+      score: [score[i], score[1 - i]], result, at, delta: 0 });
+  }
+  saveRankedDb();
+}
 // Fim/abandono confirmado: grava pending + save, aplica, save.
 function finalizeRankedMatch(room, score, reason, goalEvents, abandonSide) {
   if (!room.ranked || room.ranked.processed) return;
@@ -2462,6 +2527,7 @@ function finalizeRankedMatch(room, score, reason, goalEvents, abandonSide) {
       ids: room.ranked.ids.slice(), score: score.slice(), reason,
       at: Date.now(), goalEvents: goalEvents || [],
       ranksAtStart: room.ranked.ranksAtStart,
+      skinsAtStart: room.ranked.skinsAtStart || [null, null],
       namesAtStart: room.ranked.namesAtStart,
       abandonSide: abandonSide == null ? null : abandonSide };
     saveRankedDb(); // v2.27 CRITICO: pending sincrono pre-apply
@@ -2542,6 +2608,7 @@ function pairRankedPlayers(entryA, entryB) {
     ranked: { matchId, ids: [pa.id, pb.id], processed: false,
       ranksAtStart: [rankNameFor(pa.points), rankNameFor(pb.points)],
       pointsAtStart: [pa.points, pb.points],
+      skinsAtStart: [pa.equippedSkin || null, pb.equippedSkin || null],
       namesAtStart: [pa.name, pb.name] },
   };
   rooms.set(room.id, room);
@@ -3952,6 +4019,7 @@ function startRoomMatch(room) {
       'Fim de partida: ' + score[0] + ' x ' + score[1] + '.');
     // v2.02: fim validado processa o resultado ranqueado (1x so)
     if (room.ranked) finalizeRankedMatch(room, score, reason, goalEvents, null);
+    else recordCasualMatch(room, score, reason); // v2.68 perfil
   };
   a.match = m; a.side = 0; b.match = m; b.side = 1;
   const rankedExtra = side => room.ranked
