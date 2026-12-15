@@ -194,7 +194,7 @@ function wsSendFrame(socket, frame, droppable) {
   // memoria crescia sem limite a 60Hz). Estado e pulado; fila
   // absurda derruba a conexao (a graca de reconexao segura).
   const queued = socket.writableLength || 0;
-  if (droppable && queued > 8192) return; // v2.16: estado velho nao enfileira na frente de kick/gol
+  if (droppable && queued > 1024) return; // v2.49: ~2 snapshots; estado fresco chega em 16ms, velho nao bloqueia kick/gol
   if (queued > 1048576) { try { socket.destroy(); } catch (e) {} return; }
   try { socket.write(frame); } catch (e) { /* cliente caiu */ }
 }
@@ -353,7 +353,7 @@ class Match {
     // v1.66: acumulador por tempo real — setInterval atrasado nao
     // deixa o servidor em camera lenta vs os clientes
     this._last = Date.now(); this._acc = 0; this._lastSnap = 0;
-    this._tickAt = this._last; this._lastSnapTick = -1; this.diag = { snaps: 0, dupSnaps: 0, maxStepMs: 0 }; // v2.35 ZERO ONLINE
+    this._tickAt = this._last; this._lastSnapTick = -1; this._snapSeq = 0; this.diag = { snaps: 0, dupSnaps: 0, maxStepMs: 0 }; // v2.35/v2.49 seq de snapshot
     this.timer = setInterval(() => {
       const now = Date.now();
       this._acc += Math.min(now - this._last, 250); this._last = now;
@@ -470,7 +470,7 @@ class Match {
     this.endReason = reason; // v2.02: resultado ranqueado usa o motivo
     this.broadcast({ t: 'match_end', score: this.score, reason,
                      goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
-    this.broadcastState();
+    this.broadcastState(true);
     const cb = this.onEnd; this.onEnd = null;
     this.destroy();
     if (cb) cb();
@@ -504,12 +504,14 @@ class Match {
   }
   sendKickReject(side, id, power, reason) {
     const c = this.clients[side], b = this.ball;
-    if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Date.now(),
+    if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Math.round(this._tickAt || Date.now()), // v2.49 posicao e do ultimo tick
       tick: this.tick, id: id | 0, power, reason: reason || 'invalid',
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
     const nowR = Date.now();
-    if (nowR - this._lastRejectSnap >= 100) {
+    // v2.49: dentro do step, state corretivo roubaria o tick do
+    // state pos-integracao (dedup); reject ja leva a bola.
+    if (!this._inPhysics && nowR - this._lastRejectSnap >= 100) {
       this._lastRejectSnap = nowR;
       this.broadcastState();
     }
@@ -609,6 +611,7 @@ class Match {
   // zera a velocidade da bola no instante da deteccao (igual
   // goal() offline) e pina no fim do tick.
   physicsTick(dt, celebrating, nowMs) {
+    this._inPhysics = true;
     for (const p of this.players) {
       if (p.kickCd > 0) p.kickCd -= dt;
       if (p.passCd > 0) p.passCd -= dt;
@@ -684,6 +687,7 @@ class Match {
         this.recordActionHistory(side,
           this.actionGeometry(this.players[side]), nowMs);
     }
+    this._inPhysics = false;
   }
   step(dt) {
     if (this.dead || this.ended) return;
@@ -780,7 +784,7 @@ class Match {
                        celebration: scorerCelebration, celebDur: 2.0,
                        ball: { x: +this.ball.x.toFixed(1), y: +this.ball.y.toFixed(1), vx: 0, vy: 0 },
                        goldenGoal: this.goldenGoal, tick: this.tick, st: Date.now() });
-      this.broadcastState();
+      this.broadcastState(true); // gol: goalSeq imediato p/ reconexao
       this._lastSnap = Date.now();
     }
   }
@@ -835,7 +839,7 @@ class Match {
     // "agora"); o cliente extrapola o horizonte a partir dai sem
     // erro de ate 1 tick.
     const phase = Math.min(1.5, (this._acc + (Date.now() - this._last)) / (1000 / TICK_HZ));
-    this.broadcast({ t: 'kick', side, power, id: id | 0, st: Date.now(),
+    this.broadcast({ t: 'kick', side, power, id: id | 0, st: Math.round(this._tickAt || Date.now()), // v2.49 idem: extrapolar da fronteira do tick
       tick: +(this.tick + phase).toFixed(3),
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
@@ -922,7 +926,7 @@ class Match {
     if (!eff) return reject('no_contact');
     this.broadcastState();
   }
-  broadcastState() {
+  broadcastState(force) {
     // v2.27: sem nenhum cliente vivo (socket real) nao monta
     // payload a 60Hz p/ ninguem (ex.: os dois em graca). Fakes
     // de teste sem socket seguem recebendo via broadcast().
@@ -936,8 +940,12 @@ class Match {
     const koNow = Date.now(); // v2.02: estado da saida de bola
     const koOn = this.koActive && koNow < this.koUntil;
     if (this.koActive && !koOn) this.releaseKickoff('timeout');
-    this.diag.snaps++; if (this.tick === this._lastSnapTick) this.diag.dupSnaps++; this._lastSnapTick = this.tick;
-    this.broadcast({ t: 'state', tick: this.tick, st: Math.round(this._tickAt || Date.now()), // v2.35: fronteira real do tick
+    // v2.49: mesmo tick nao vira segundo snapshot (claim/gol/
+    // reset ja mandaram evento proprio; duplicado so fazia o
+    // cliente reaplicar replay/correcao e gastar parse/DOM).
+    if (!force && this.tick === this._lastSnapTick) { this.diag.dupSnaps++; return; }
+    this.diag.snaps++; this._lastSnapTick = this.tick;
+    this.broadcast({ t: 'state', tick: this.tick, ss: ++this._snapSeq, st: Math.round(this._tickAt || Date.now()), // v2.35 fronteira real; v2.49 ss sequencia
       timeLeft: +this.timeLeft.toFixed(2), goldenGoal: this.goldenGoal,
       ko: { side: this.koSide, active: koOn,
             leftMs: koOn ? Math.max(0, this.koUntil - koNow) : 0 },
@@ -1804,14 +1812,21 @@ rebuildGoogleIndex();
 const SAVE_COALESCE_MS = Number(process.env.SAVE_COALESCE_MS || 1000); // env so p/ teste
 let saveDirty = false, saveTimer = null, saveWriting = false;
 let saveGen = 0, lastBakAt = 0;
-function rotateBakIfDue() {
+function rotateBakIfDue(asyncBak) {
   const now = Date.now();
   if (now - lastBakAt < 60000) return; // v2.27: .bak no max 1x/min
   lastBakAt = now;
-  // backup rotativo .bak1-.bak3 antes de sobrescrever
-  for (const [from, to] of [[RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'],
-                            [RANKED_DATA_FILE + '.bak1', RANKED_DATA_FILE + '.bak2'],
-                            [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1']]) {
+  const pairs = [[RANKED_DATA_FILE + '.bak2', RANKED_DATA_FILE + '.bak3'],
+                 [RANKED_DATA_FILE + '.bak1', RANKED_DATA_FILE + '.bak2'],
+                 [RANKED_DATA_FILE, RANKED_DATA_FILE + '.bak1']];
+  if (asyncBak) { // v2.49: flush cosmetico nao trava partidas
+    let i = 0;
+    const next = () => { if (i >= pairs.length) return;
+      const [from, to] = pairs[i++];
+      fs.copyFile(from, to, () => next()); };
+    next(); return;
+  }
+  for (const [from, to] of pairs) {
     try { fs.copyFileSync(from, to); } catch (e) { /* ainda nao existe */ }
   }
 }
@@ -1842,7 +1857,7 @@ function flushSaveRankedDbAsync() {
   let data;
   try {
     fs.mkdirSync(path.dirname(RANKED_DATA_FILE), { recursive: true });
-    rotateBakIfDue();
+    rotateBakIfDue(true);
     data = JSON.stringify(rankedDb);
   } catch (e) {
     saveWriting = false; saveDirty = true;
@@ -2671,7 +2686,7 @@ function sendAuthOk(client, player, extra) {
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
         seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
         kickPresses: mp.kickPresses, passPresses: mp.passPresses });
-      room.match.broadcastState();
+      room.match.broadcastState(true); // reconexao: mesmo tick com ss novo
       sendRoom(room); broadcastRooms();
       // v2.29: reconexao ranqueada recebe o historico do chat
       // da partida; o adversario ve o evento de reconexao.
@@ -3414,7 +3429,7 @@ function joinRoom(client, room, viaCode) {
           seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
           kickPresses: mp.kickPresses,
           passPresses: mp.passPresses });
-        room.match.broadcastState();
+        room.match.broadcastState(true); // reconexao: mesmo tick com ss novo
       }
       touch(room);
       console.log(client.name, 'reconectou na sala', room.code);
@@ -3962,10 +3977,18 @@ const TERMS_PAGE = termsPage();
 // mudaram, remonta na hora (health nunca mente contador); sem
 // mudanca, polling repetido reaproveita o Buffer por ate 1s.
 let healthCache = { at: 0, body: null, sig: '' };
+let loopLagMs = 0, loopLagMaxMs = 0, _lagAt = Date.now();
+setInterval(() => { const n = Date.now();
+  loopLagMs = Math.max(0, n - _lagAt - 500);
+  if (loopLagMs > loopLagMaxMs) loopLagMaxMs = loopLagMs;
+  _lagAt = n; }, 500).unref(); // v2.49 diag de stall
 function healthBody() {
   const now = Date.now();
-  let playing = 0;
-  for (const r of rooms.values()) if (r.match) playing++;
+  let playing = 0, snaps = 0, dupSnaps = 0, maxStepMs = 0;
+  for (const r of rooms.values()) if (r.match) { playing++;
+    const d = r.match.diag || {};
+    snaps += d.snaps || 0; dupSnaps += d.dupSnaps || 0;
+    if ((d.maxStepMs || 0) > maxStepMs) maxStepMs = d.maxStepMs; }
   const online = onlineCount();
   const sig = rooms.size + '|' + playing + '|' + clients.size + '|' +
     online + '|' + Object.keys(rankedDb.players).length + '|' +
@@ -3977,6 +4000,7 @@ function healthBody() {
     rooms: rooms.size, matches: playing, clients: clients.size,
     online, // v2.04 autenticados conectados
     minClientVersion: MIN_CLIENT_VERSION,
+    diag: { snaps, dupSnaps, maxStepMs, loopLagMs, loopLagMaxMs },
     ranked: { players: Object.keys(rankedDb.players).length,
               queue: rankQueue.size, integrityOk: lastIntegrity.ok,
               online,
@@ -4030,8 +4054,12 @@ server.on('upgrade', (req, socket) => {
     const nowR = Date.now();
     client.tokens = Math.min(240, client.tokens + (nowR - client.tokensAt) * 0.12);
     client.tokensAt = nowR;
-    if (client.tokens < 1) return;
-    client.tokens -= 1;
+    // v2.49: claim/ping nao somem no rate-limit (validacao do
+    // claim ja e forte; ping tem limite proprio no wsAttach).
+    if (msg.t !== 'kick_fire' && msg.t !== 'ping') {
+      if (client.tokens < 1) return;
+      client.tokens -= 1;
+    }
     // v2.02: nome de rank_* e validado no handler ranqueado.
     // v2.04: nome fora do ranqueado (sala/hello) passa pela
     // moderacao — ofensivo vira *** e fica registrado no log.

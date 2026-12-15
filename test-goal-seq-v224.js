@@ -46,7 +46,7 @@ ok(m.score[0]===3&&!!m.goalSeq&&!ended,'gol de ouro comemora antes de encerrar')
 for(let i=0;i<125;i++)m.step(1/60);
 ok(ended&&m.ended,'gol de ouro encerra apos 2s');
 // 5) estado p/ reconexao traz goalSeq
-m=mkMatch(); shoot(m,1000,290,700,0); m.msgs.length=0; m.broadcastState();
+m=mkMatch(); shoot(m,1000,290,700,0); m.msgs.length=0; m.broadcastState(true); // reconexao forca mesmo tick (ss novo)
 const st=m.msgs.find(o=>o.t==='state');
 ok(st.goalSeq&&st.goalSeq.scorer===0&&st.goalSeq.t>1.9,'state traz goalSeq (reconexao)');
 console.log('goal-seq v2.24:',n,'OK');
