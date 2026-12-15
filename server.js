@@ -1276,6 +1276,17 @@ const SKIN_CATALOG = {
   rei_sombras: { diamonds: 160 },
   supernova: { diamonds: 175 },
   mestre: { master: true }, // exclusiva 2020 pts
+  // v3.06 skins de times (conjunto com banner do mesmo time)
+  time_botafogo: { coins: 350 }, // Botafogo COMUM
+  time_fluminense: { coins: 400 }, // Fluminense COMUM
+  time_palmeiras: { coins: 800 }, // Palmeiras RARA
+  time_corinthians: { coins: 900 }, // Corinthians RARA
+  time_flamengo: { diamonds: 45 }, // Flamengo ÉPICA
+  time_gremio: { diamonds: 50 }, // Grêmio ÉPICA
+  time_liverpool: { diamonds: 95 }, // Liverpool LENDÁRIA
+  time_bayern: { diamonds: 100 }, // Bayern LENDÁRIA
+  time_real_madrid: { diamonds: 150 }, // Real Madrid MÍTICA
+  time_barcelona: { diamonds: 160 }, // Barcelona MÍTICA
 };
 
 const LEGACY_SKIN_PRICES = {
@@ -1426,20 +1437,20 @@ const COSMETIC_CATALOG = {
   portal_dourado: { type: 'portal', diamonds: 85 },
   // v3.05 banners equipaveis (2 por raridade): fundo do nome no
   // lobby, perfil, perfil publico e linha do ranking global.
-  banner_arena: { type: 'banner', free: true },
-  banner_azul: { type: 'banner', coins: 300 },
-  banner_gramado: { type: 'banner', coins: 600 },
-  banner_neon: { type: 'banner', diamonds: 30 },
-  banner_fogo: { type: 'banner', diamonds: 45 },
-  banner_eletrico: { type: 'banner', diamonds: 45 },
-  banner_ouro: { type: 'banner', diamonds: 65 },
-  banner_campeao: { type: 'banner', diamonds: 80 },
-  banner_cosmico: { type: 'banner', diamonds: 90 },
-  banner_supremo: { type: 'banner', diamonds: 110 },
+  banner_botafogo: { type: 'banner', free: true }, // Botafogo COMUM
+  banner_fluminense: { type: 'banner', coins: 300 }, // Fluminense COMUM
+  banner_palmeiras: { type: 'banner', coins: 600 }, // Palmeiras RARA
+  banner_corinthians: { type: 'banner', diamonds: 30 }, // Corinthians RARA
+  banner_flamengo: { type: 'banner', diamonds: 45 }, // Flamengo ÉPICA
+  banner_gremio: { type: 'banner', diamonds: 45 }, // Grêmio ÉPICA
+  banner_liverpool: { type: 'banner', diamonds: 65 }, // Liverpool LENDÁRIA
+  banner_bayern: { type: 'banner', diamonds: 80 }, // Bayern LENDÁRIA
+  banner_real_madrid: { type: 'banner', diamonds: 90 }, // Real Madrid MÍTICA
+  banner_barcelona: { type: 'banner', diamonds: 110 }, // Barcelona MÍTICA
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
   emoji: null, celebration: 'celeb_confetes', portal: null,
-  banner: 'banner_arena' };
+  banner: 'banner_botafogo' };
 function cosmeticPrice(item) {
   const c = COSMETIC_CATALOG[item];
   if (!c || c.free) return null;
@@ -1451,7 +1462,19 @@ function validFavoriteKey(key) {
   if (key.startsWith('skin:')) return !!SKIN_CATALOG[key.slice(5)];
   return !!COSMETIC_CATALOG[key];
 }
+const LEGACY_BANNER_306 = { banner_arena: 'banner_botafogo',
+  banner_azul: 'banner_fluminense', banner_gramado: 'banner_palmeiras',
+  banner_neon: 'banner_corinthians', banner_fogo: 'banner_flamengo',
+  banner_eletrico: 'banner_gremio', banner_ouro: 'banner_liverpool',
+  banner_campeao: 'banner_bayern', banner_cosmico: 'banner_real_madrid',
+  banner_supremo: 'banner_barcelona' };
 function normalizeCosmetics(p) {
+  if (Array.isArray(p.cosmeticsOwned))
+    p.cosmeticsOwned = p.cosmeticsOwned.map(id => LEGACY_BANNER_306[id] || id);
+  if (p.equippedCosmetics && LEGACY_BANNER_306[p.equippedCosmetics.banner])
+    p.equippedCosmetics.banner = LEGACY_BANNER_306[p.equippedCosmetics.banner];
+  if (Array.isArray(p.favorites))
+    p.favorites = p.favorites.map(id => LEGACY_BANNER_306[id] || id);
   const owned = Array.isArray(p.cosmeticsOwned)
     ? [...new Set(p.cosmeticsOwned.filter(id => COSMETIC_CATALOG[id]))]
     : [];
@@ -1932,7 +1955,7 @@ function playerRankEntry(pl, position, category, me, clubRowsById) {
     clubName: club ? club.name : null,
     shield: club ? club.shield : null,
     skin: pl.equippedSkin || null,
-    banner: (pl.equippedCosmetics && pl.equippedCosmetics.banner) || 'banner_arena',
+    banner: (pl.equippedCosmetics && pl.equippedCosmetics.banner) || 'banner_botafogo',
     rankName: rankNameFor(pl.points || 0),
     points: pl.points || 0, goals,
     value: category === 'goals' ? goals : (pl.points || 0),
@@ -3081,7 +3104,7 @@ function publicProfileOf(target, me) {
     clubShield: club ? club.shield : null,
     equippedSkin: (target.equippedSkin && SKIN_CATALOG[target.equippedSkin])
       ? target.equippedSkin : null,
-    banner: (target.equippedCosmetics && target.equippedCosmetics.banner) || 'banner_arena',
+    banner: (target.equippedCosmetics && target.equippedCosmetics.banner) || 'banner_botafogo',
     friendCode: target.id,
     xp: target.xp || 0,
     stats: pack(st), casualStats: pack(cs),
