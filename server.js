@@ -1250,46 +1250,34 @@ function applyWalletFloor(player) {
 // venda. Ids legados preservados (neon/ouro/fogo/branco/
 // listras): quem ja tinha continua tendo, sem tirar nada.
 const SKIN_CATALOG = {
-  arena_azul: { free: true }, // inicial de toda conta
-  campo_verde: { coins: 200 },
-  areia_dourada: { coins: 250 },
-  noite_roxa: { coins: 300 },
-  vermelho_rua: { coins: 350 },
-  gelo_claro: { coins: 500 },
-  neon_lima: { coins: 600 },
-  laranja_turbo: { coins: 700 },
-  rosa_choque: { coins: 800 },
-  grafite_ouro: { coins: 900 },
-  tempestade: { diamonds: 35 },
-  vulcao: { diamonds: 40 },
-  oceano_profundo: { diamonds: 45 },
-  floresta_neon: { diamonds: 50 },
-  ametista: { diamonds: 55 },
-  dragao_carmesim: { diamonds: 85 },
-  fenix_solar: { diamonds: 90 },
-  titan_glacial: { diamonds: 95 },
-  imperador: { diamonds: 100 },
-  celestial_ouro: { diamonds: 110 },
-  eclipse_eterno: { diamonds: 130 },
-  buraco_cosmico: { diamonds: 140 },
-  deus_raio: { diamonds: 150 },
-  rei_sombras: { diamonds: 160 },
-  supernova: { diamonds: 175 },
-  mestre: { master: true }, // exclusiva 2020 pts
-  // v3.06 skins de times (conjunto com banner do mesmo time)
-  time_botafogo: { coins: 350 }, // Botafogo COMUM
+  // v3.08: so skins de times + Mestre; Botafogo e a padrao gratis
+  time_botafogo: { free: true }, // Botafogo COMUM (padrao)
   time_fluminense: { coins: 400 }, // Fluminense COMUM
   time_palmeiras: { coins: 800 }, // Palmeiras RARA
   time_corinthians: { coins: 900 }, // Corinthians RARA
-  time_flamengo: { diamonds: 45 }, // Flamengo ÉPICA
-  time_gremio: { diamonds: 50 }, // Grêmio ÉPICA
-  time_liverpool: { diamonds: 95 }, // Liverpool LENDÁRIA
-  time_bayern: { diamonds: 100 }, // Bayern LENDÁRIA
-  time_real_madrid: { diamonds: 150 }, // Real Madrid MÍTICA
-  time_barcelona: { diamonds: 160 }, // Barcelona MÍTICA
+  time_flamengo: { diamonds: 45 }, // Flamengo EPICA
+  time_gremio: { diamonds: 50 }, // Gremio EPICA
+  time_liverpool: { diamonds: 95 }, // Liverpool LENDARIA
+  time_bayern: { diamonds: 100 }, // Bayern LENDARIA
+  time_real_madrid: { diamonds: 150 }, // Real Madrid MITICA
+  time_barcelona: { diamonds: 160 }, // Barcelona MITICA
+  mestre: { master: true }, // exclusiva 2020 pts
 };
 
 const LEGACY_SKIN_PRICES = {
+  // v3.08 skins antigas removidas (reembolso na migracao)
+  campo_verde: { coins: 200 }, areia_dourada: { coins: 250 },
+  noite_roxa: { coins: 300 }, vermelho_rua: { coins: 350 },
+  gelo_claro: { coins: 500 }, neon_lima: { coins: 600 },
+  laranja_turbo: { coins: 700 }, rosa_choque: { coins: 800 },
+  grafite_ouro: { coins: 900 }, tempestade: { diamonds: 35 },
+  vulcao: { diamonds: 40 }, oceano_profundo: { diamonds: 45 },
+  floresta_neon: { diamonds: 50 }, ametista: { diamonds: 55 },
+  dragao_carmesim: { diamonds: 85 }, fenix_solar: { diamonds: 90 },
+  titan_glacial: { diamonds: 95 }, imperador: { diamonds: 100 },
+  celestial_ouro: { diamonds: 110 }, eclipse_eterno: { diamonds: 130 },
+  buraco_cosmico: { diamonds: 140 }, deus_raio: { diamonds: 150 },
+  rei_sombras: { diamonds: 160 }, supernova: { diamonds: 175 },
   fogo: { diamonds: 120 },
   fenix: { diamonds: 110 },
   buraco: { diamonds: 130 },
@@ -1339,7 +1327,7 @@ const LEGACY_SKIN_PRICES = {
 // antigo. Conquista/Mestre/iniciais sem custo nao reembolsam
 // (Mestre e preservada). Idempotente: as antigas saem da posse
 // na migracao, entao rodar de novo nao reembolsa outra vez.
-const STARTER_SKIN = 'arena_azul';
+const STARTER_SKIN = 'time_botafogo'; // v3.08 padrao
 function migrateLegacySkins(player, auditIn) {
   if (!Array.isArray(player.skinsOwned)) player.skinsOwned = [];
   const audit = Array.isArray(auditIn) ? auditIn : [];
@@ -1348,7 +1336,8 @@ function migrateLegacySkins(player, auditIn) {
   for (const id of player.skinsOwned) {
     if (SKIN_CATALOG[id]) { if (!kept.includes(id)) kept.push(id); continue; }
     removed.push(id);
-    if (id === 'neon' || id === 'classicoazul') continue; // iniciais sem custo
+    if (id === 'neon' || id === 'classicoazul' ||
+        id === 'arena_azul') continue; // iniciais sem custo // iniciais sem custo
     const paid = audit.filter(a => a && a.type === 'purchase' &&
       a.playerId === player.id && a.skin === id)
       .sort((a, b) => (b.at || 0) - (a.at || 0))[0];
@@ -1447,13 +1436,14 @@ const COSMETIC_CATALOG = {
   banner_bayern: { type: 'banner', diamonds: 80 }, // Bayern LENDÁRIA
   banner_real_madrid: { type: 'banner', diamonds: 90 }, // Real Madrid MÍTICA
   banner_barcelona: { type: 'banner', diamonds: 110 }, // Barcelona MÍTICA
+  banner_mestre: { type: 'banner', master: true }, // v3.08 exclusivo Mestre 2020+
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
   emoji: null, celebration: 'celeb_confetes', portal: null,
   banner: 'banner_botafogo' };
 function cosmeticPrice(item) {
   const c = COSMETIC_CATALOG[item];
-  if (!c || c.free) return null;
+  if (!c || c.free || c.master) return null; // v3.08 Mestre nao comprável
   const currency = c.diamonds ? 'diamonds' : 'coins';
   return { currency, price: c[currency] };
 }
@@ -1480,6 +1470,12 @@ function normalizeCosmetics(p) {
     : [];
   for (const [id, c] of Object.entries(COSMETIC_CATALOG))
     if (c.free && !owned.includes(id)) owned.push(id);
+  // v3.08 banner Mestre: desbloqueia so com 2020+ pts
+  if ((p.points || 0) >= 2020 && !owned.includes('banner_mestre'))
+    owned.push('banner_mestre');
+  if ((p.points || 0) < 2020 && p.equippedCosmetics &&
+      p.equippedCosmetics.banner === 'banner_mestre')
+    p.equippedCosmetics.banner = 'banner_botafogo';
   p.cosmeticsOwned = owned;
   const eq = (p.equippedCosmetics &&
     typeof p.equippedCosmetics === 'object')
@@ -2303,6 +2299,7 @@ function profileOf(player) {
     equippedCosmetics: Object.assign({}, player.equippedCosmetics),
     favorites: (player.favorites || []).slice(),
     masterSkinUnlocked: player.skinsOwned.includes('mestre'),
+    nameChangesLeft: Math.max(0, 1 - (player.nameChangesUsed || 0)), // v3.08
     friendCode: player.id,
     online: onlineCount(),
     missions: missionsView(player),
@@ -3318,7 +3315,15 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'invalid_name',
           'Nome inválido: use de 2 a 24 caracteres, sem < ou >.');
       const player = rankedDb.players[client.accountId];
+      if (player.name === name)
+        return wsSend(client.socket,
+          { t: 'rank_profile', profile: profileOf(player) });
+      // v3.08: so 1 troca apos a criacao; depois nome definitivo
+      if ((player.nameChangesUsed || 0) >= 1)
+        return rankError(client, 'name_change_used',
+          'Você já usou sua única troca de nome.');
       player.name = name;
+      player.nameChangesUsed = (player.nameChangesUsed || 0) + 1;
       client.name = name;
       invalidateSortedPlayers(); scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return wsSend(client.socket, { t: 'rank_profile', profile: profileOf(player) });
@@ -3561,6 +3566,16 @@ function handleRankMessage(client, msg) {
           item, duplicate: true, pricePaid: 0,
           purchase: { item, duplicate: true, pricePaid: 0 } });
       }
+      if (cat.master) {
+        if ((player.points || 0) < 2020)
+          return rankError(client, 'item_master_only',
+            'Banner exclusivo de quem alcança Mestre (2.020 pts).');
+        if (!player.cosmeticsOwned.includes(item))
+          player.cosmeticsOwned.push(item);
+        player.equippedCosmetics[cat.type] = item;
+        scheduleSaveRankedDb();
+        return sendWallet(client, player, null, { item });
+      }
       const priced = cosmeticPrice(item);
       if (!priced)
         return rankError(client, 'item_free',
@@ -3611,6 +3626,9 @@ function handleRankMessage(client, msg) {
       const cat = COSMETIC_CATALOG[item];
       if (!cat || cat.type !== type)
         return rankError(client, 'item_unknown', 'Item desconhecido.');
+      if (cat.master && (player.points || 0) < 2020)
+        return rankError(client, 'item_master_only',
+          'Banner exclusivo de quem alcança Mestre (2.020 pts).');
       if (!player.cosmeticsOwned.includes(item))
         return rankError(client, 'item_not_owned',
           'Você ainda não tem esse item.');
