@@ -2920,6 +2920,9 @@ function sendAuthOk(client, player, extra) {
         opponentRankName: room.ranked.ranksAtStart[1 - i],
         opponentPoints: room.ranked.pointsAtStart[1 - i],
         opponentId: room.ranked.ids[1 - i],
+        opponentSkin: (opp && SKIN_CATALOG[opp.equippedSkin])
+          ? opp.equippedSkin : null,
+        opponentLoadout: loadoutOf(room.players[1 - i]),
         score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
         seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
@@ -3688,6 +3691,8 @@ function joinRoom(client, room, viaCode) {
         // a 180s contra o do adversario
         wsSend(client.socket, { t: 'matched', side: i,
           opponent: room.players[1 - i] ? room.players[1 - i].name : 'Rival',
+          opponentSkin: loadoutOf(room.players[1 - i]).skin,
+          opponentLoadout: loadoutOf(room.players[1 - i]),
           roomId: room.id, resumed: true, koSide: room.match.koSide,
           koLeftMs: room.match.koLeftMs(),
           ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
@@ -3731,6 +3736,37 @@ function joinRoom(client, room, viaCode) {
   chatMatchSystem(room, 'join', client, client); // v2.29
   sendChatMatchHistory(client, room);
 }
+// v2.55: loadout cosmetico validado p/ o oponente ver a skin
+// real (e bola/rastro/emoji equipados) na partida. So IDs do
+// catalogo e possuido/equipped; cliente antigo ignora os campos.
+function loadoutOf(client) {
+  const pl = client && client.accountId
+    ? rankedDb.players[client.accountId] : null;
+  if (!pl) return { skin: null, ball: null, trail: null, emoji: null };
+  normalizeCosmetics(pl);
+  const eq = pl.equippedCosmetics || {};
+  const valid = (type, id) => (id && COSMETIC_CATALOG[id] &&
+    COSMETIC_CATALOG[id].type === type) ? id : null;
+  return {
+    skin: (pl.equippedSkin && SKIN_CATALOG[pl.equippedSkin] &&
+      pl.skinsOwned.includes(pl.equippedSkin)) ? pl.equippedSkin : null,
+    ball: valid('ball', eq.ball), trail: valid('trail', eq.trail),
+    emoji: valid('emoji', eq.emoji) };
+}
+const MATCH_EMOJIS = ['😂','🔥','👏','😱','❤️','⚽'];
+function handleMatchEmoji(client, msg) {
+  const room = client.room;
+  if (!room || room.closed || room.players.indexOf(client) < 0) return;
+  const emoji = String(msg.emoji || '');
+  if (!MATCH_EMOJIS.includes(emoji)) return;
+  const now = Date.now();
+  if (client._emojiAt && now - client._emojiAt < 1500) return;
+  client._emojiAt = now;
+  const out = { t: 'match_emoji', roomId: room.id,
+    side: room.players.indexOf(client), name: client.name, emoji };
+  for (const p of room.players)
+    if (p && !p.gone) wsSend(p.socket, out);
+}
 function startRoomMatch(room) {
   const [a, b] = room.players;
   const m = new Match(a, b);
@@ -3752,9 +3788,12 @@ function startRoomMatch(room) {
         opponentRankName: room.ranked.ranksAtStart[1 - side],
         opponentPoints: room.ranked.pointsAtStart[1 - side],
         opponentId: room.ranked.ids[1 - side] } : {};
+  const loadA = loadoutOf(a), loadB = loadoutOf(b);
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
+    opponentSkin: loadB.skin, opponentLoadout: loadB,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
+    opponentSkin: loadA.skin, opponentLoadout: loadA,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
@@ -4368,6 +4407,9 @@ server.on('upgrade', (req, socket) => {
         break;
       case 'chat_match': // v2.29
         handleChatMatch(client, msg);
+        break;
+      case 'match_emoji': // v2.55 emoji da partida p/ os dois
+        handleMatchEmoji(client, msg);
         break;
       case 'chat_match_sync': // v2.29
         if (!client.room || client.room.players.indexOf(client) < 0)
