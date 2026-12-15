@@ -1,7 +1,9 @@
 # X1 ARENA — servidor separado de recarga TESTE
 
 Servidor Node sem dependências para o Pix dentro do jogo do
-**X1 ARENA TESTE** (300 diamantes / R$ 10,00) via API Cakto.
+**X1 ARENA TESTE** via API Cakto, com dois pacotes:
+`dia150` = 150 diamantes / base R$ 5,00 e
+`dia300` = 300 diamantes / base R$ 10,00.
 
 Este pacote é separado do jogo e do servidor principal. Não contém APK,
 dados de jogadores, `ranked-data`, secrets nem código do principal.
@@ -42,7 +44,9 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
 
 ## Endpoints
 
-- `GET /health` — estado de ativação, admin configurado e store.
+- `GET /health` — estado de ativação, admin configurado, store e
+  `packages` (dia150/dia300 com `configured` e nomes de variáveis
+  faltantes por pacote, sem secrets).
 - `POST /recarga/charges` — cria/reutiliza cobrança Pix da intenção.
   Falhas da Cakto (OAuth, recusa, rede ou resposta inválida) retornam
   HTTP 200 com `ok:false`, `reason`, `caktoStage`, `caktoStatus` quando
@@ -58,8 +62,9 @@ O health nunca mostra valores de secret, só nomes de variáveis faltantes.
 - `GET /admin/offers-page` — página administrativa simples para Lucas
   digitar a senha admin no navegador e descobrir o offer ID sem mandar a
   senha no chat. A senha não é salva em `localStorage`/`sessionStorage`.
-- `GET /admin/cakto/offers` — diagnóstico protegido para descobrir o
-  offer ID; exige `x-recarga-key` igual a `RECARGA_INTENT_CREATE_KEY`.
+- `GET /admin/cakto/offers?package=dia150|dia300` — diagnóstico
+  protegido para descobrir o offer ID do pacote; exige `x-recarga-key`
+  igual a `RECARGA_INTENT_CREATE_KEY`.
   Não gera cobrança e não expõe secret/token. Em falha, distingue
   `cakto_oauth_falhou`, `cakto_recusou_consulta_ofertas` e
   `cakto_indisponivel`, com `caktoStage`, `caktoStatus` e somente
@@ -97,9 +102,13 @@ ofertas e o registro de intenções. Não reutilize senha pessoal.
 |---|---|
 | `HOST` | `0.0.0.0` |
 | `CAKTO_API_BASE_URL` | `https://api.cakto.com.br` |
-| `CAKTO_PRODUCT_ID` | `11429553-f7b0-4122-a970-1c1e71374deb` |
+| `CAKTO_PRODUCT_ID` | `11429553-f7b0-4122-a970-1c1e71374deb` (legado, fallback do dia300) |
+| `CAKTO_PRODUCT_ID_DIA300` | opcional; se preenchido, tem prioridade sobre o legado |
 | `CAKTO_OFFER_ID_DIA300` | preencher depois do diagnóstico de ofertas |
 | `CAKTO_CHECKOUT_URL_DIA300` | `https://pay.cakto.com.br/iax7o8t_1467932` |
+| `CAKTO_PRODUCT_ID_DIA150` | preencher após criar o produto de 150 diamantes |
+| `CAKTO_OFFER_ID_DIA150` | preencher depois do diagnóstico de ofertas do dia150 |
+| `CAKTO_CHECKOUT_URL_DIA150` | checkout do produto dia150 (só fallback hospedado) |
 | `CAKTO_PIX_EXPIRES_IN` | `900` |
 | `CAKTO_QUERY_ORDER_ON_STATUS` | `false` no começo |
 | `RECARGA_STORE_FILE` | `/data/recarga-store.json` |
@@ -218,4 +227,11 @@ criação, cobrança Pix mockada, polling sem crédito, CORS configurado,
 logs sanitizados, store corrompido/persistente e ausência de secret nas
 respostas.
 
-- Valor Cakto: `amount` é total final e pode incluir taxa (ex.: 1099); validação do pacote prioriza `baseAmount`/`offer.price` (1000) e registra final/base/oferta separadamente.
+- Valor Cakto: `amount` é total final e pode incluir taxa (ex.: 599 no
+  dia150, 1099 no dia300); validação do pacote prioriza
+  `baseAmount`/`offer.price` (500/1000) e registra final/base/oferta
+  separadamente. Webhook valida produto/oferta/base conforme o pacote
+  da intenção; crédito e reversão usam a quantidade do pacote.
+- Pacote sem produto/oferta configurados (ex.: dia150 antes de criar o
+  produto na Cakto) responde 503 `payment_not_activated` com os nomes
+  das variáveis faltantes, sem quebrar o outro pacote.

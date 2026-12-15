@@ -44,6 +44,17 @@ async function withServer(cfg, fn) {
         'health incompleto lista faltantes sem valores secretos');
       ok(!JSON.stringify(health).includes('client-secret'),
         'health não expõe secret');
+      const health150 = health.packages.find(p => p.id === 'dia150');
+      const health300 = health.packages.find(p => p.id === 'dia300');
+      ok(health.packages.length === 2 &&
+        health150.diamonds === 150 && health150.priceCents === 500 &&
+        health150.configured === false &&
+        health150.missing.includes('CAKTO_PRODUCT_ID_DIA150') &&
+        health150.missing.includes('CAKTO_OFFER_ID_DIA150') &&
+        health150.missing.includes('CAKTO_CHECKOUT_URL_DIA150') &&
+        health300.diamonds === 300 && health300.priceCents === 1000 &&
+        health300.configured === false,
+        'health lista pacotes dia150/dia300 com faltantes por pacote');
       const admin = await fetch(base + '/admin/cakto/offers');
       const adminBody = await admin.json();
       ok(admin.status === 200 && adminBody.ok === false &&
@@ -217,7 +228,9 @@ async function withServer(cfg, fn) {
       !JSON.stringify(offersNetworkDiag.body).includes('token-ficticio'),
       'falha de rede nas ofertas vira indisponível sanitizado');
     const missingConfigDiag = await Server.diagnoseOffers(
-      { ...cfg, clientId: '', clientSecret: '', productId: '' },
+      { ...cfg, clientId: '', clientSecret: '', productId: '',
+        packages: { dia150: { productId: '', offerId: '', checkoutUrl: '' },
+          dia300: { productId: '', offerId: '', checkoutUrl: '' } } },
       { listOffers: async () => { throw new Error('não deve consultar'); } });
     ok(missingConfigDiag.status === 200 &&
       missingConfigDiag.body.ok === false &&
@@ -494,6 +507,123 @@ async function withServer(cfg, fn) {
         body.caktoError.code === 'invalid_client',
         'endpoint admin entrega diagnóstico HTTP 200 ok:false sem confundir OAuth 401 com senha incorreta');
     });
+
+    /* Pacote dia150: envs próprias, cobrança 599/base 500, crédito 150 */
+    const envCfg = Server.configFromEnv({
+      CAKTO_PRODUCT_ID: 'prod-legado',
+      CAKTO_PRODUCT_ID_DIA150: 'prod150', CAKTO_OFFER_ID_DIA150: 'offer150',
+      CAKTO_CHECKOUT_URL_DIA150: 'https://pay.example/dia150',
+      CAKTO_OFFER_ID_DIA300: 'offer300'
+    });
+    ok(envCfg.packages.dia150.productId === 'prod150' &&
+      envCfg.packages.dia150.offerId === 'offer150' &&
+      envCfg.productId === 'prod-legado' &&
+      Server.packageConfig(envCfg, 'dia300').productId === 'prod-legado' &&
+      Server.packageConfig(envCfg, 'dia300').offerId === 'offer300',
+      'envs por pacote com fallback legado CAKTO_PRODUCT_ID para dia300');
+    const envCfg300 = Server.configFromEnv({
+      CAKTO_PRODUCT_ID: 'prod-legado', CAKTO_PRODUCT_ID_DIA300: 'prod300',
+      CAKTO_CHECKOUT_URL_DIA300: 'https://pay.example/dia300'
+    });
+    ok(envCfg300.productId === 'prod300' &&
+      envCfg300.checkoutUrl === 'https://pay.example/dia300',
+      'CAKTO_PRODUCT_ID_DIA300 tem prioridade sobre o legado');
+
+    const cfg150 = { ...cfg, logger: () => {},
+      storeFile: path.join(tmp, 'store150.json'),
+      packages: {
+        dia150: { productId: 'prod150', offerId: 'offer150',
+          checkoutUrl: 'https://pay.example/dia150' },
+        dia300: { productId: 'prod1', offerId: 'offer-main',
+          checkoutUrl: cfg.checkoutUrl }
+      },
+      fetchImpl: async (url, options) => {
+        if (url.endsWith('/public_api/token/')) {
+          return mockResponse(200, { access_token: 'token-ficticio', expires_in: 36000 });
+        }
+        if (url.includes('/public_api/offers/?')) {
+          return mockResponse(200, { results: [
+            { id: 'offer150', name: 'Oferta 150', price: 5, currency: 'BRL',
+              status: 'active', default: true, product: 'prod150',
+              type: 'unique' } ] });
+        }
+        const sent = JSON.parse(options.body);
+        assert(sent.items[0].offerId === 'offer150',
+          'cobrança dia150 usa offerId do pacote dia150');
+        return mockResponse(201, { id: 'order-150', status: 'waiting_payment',
+          amount: '5.99', baseAmount: '5.00',
+          product: { id: 'prod150' }, offer: { id: 'offer150', price: 5 },
+          pix: { qrCode: pixText,
+            expirationDate: new Date(Date.now() + 900000).toISOString() } });
+      } };
+    const diag150 = await Server.diagnoseOffers(
+      cfg150, Server.createCaktoClient(cfg150), 'dia150');
+    ok(diag150.body.ok && diag150.body.packageId === 'dia150' &&
+      diag150.body.recommendedOfferId === 'offer150' &&
+      diag150.body.configuredOfferMatches === true,
+      'diagnóstico dia150 recomenda oferta de R$ 5 do produto dia150');
+    const store150 = Server.emptyStore();
+    const charge150 = await Server.createCharge(store150, {
+      intentId: 'intent_dia150_123', callbackToken: 'cb_dia150_123456',
+      playerId: 'jogador150', packageId: 'dia150', payer,
+      fingerprint: 'device-fingerprint-150'
+    }, cfg150, Server.createCaktoClient(cfg150));
+    ok(charge150.status === 201 && charge150.body.packageId === 'dia150' &&
+      charge150.body.charge.amountCents === 500 &&
+      charge150.body.charge.finalAmountCents === 599 &&
+      charge150.body.charge.baseAmountCents === 500 &&
+      charge150.body.charge.diamonds === 150,
+      'charge dia150 aceita total 599 com base/oferta 500');
+    function webhook150(over = {}, event = 'purchase_approved') {
+      return { secret: cfg150.webhookSecret, event, data: {
+        id: 'order-150', status: 'paid', amount: 5.99, baseAmount: 5,
+        callback: 'cb_dia150_123456', product: { id: 'prod150' },
+        offer: { id: 'offer150', price: 5 }, ...over } };
+    }
+    let r150 = Server.processWebhook(store150, webhook150({
+      amount: 10.99, baseAmount: 10, product: { id: 'prod1' },
+      offer: { id: 'offer-main', price: 10 } }), cfg150);
+    ok(r150.status === 422 && Server.balanceFor(store150, 'jogador150') === 0,
+      'webhook do pacote dia300 não credita intenção dia150');
+    r150 = Server.processWebhook(store150, webhook150(), cfg150);
+    ok(r150.status === 200 && r150.body.diamonds === 150 &&
+      Server.balanceFor(store150, 'jogador150') === 150,
+      'webhook dia150 credita exatamente 150');
+    r150 = Server.processWebhook(store150, webhook150(), cfg150);
+    ok(r150.body.duplicate && Server.balanceFor(store150, 'jogador150') === 150,
+      'webhook dia150 repetido não duplica');
+    r150 = Server.processWebhook(store150, webhook150({}, 'refund'), cfg150);
+    ok(r150.status === 200 && Server.balanceFor(store150, 'jogador150') === 0,
+      'refund dia150 reverte exatamente 150');
+    r150 = Server.processWebhook(store150, webhook150({}, 'chargeback'), cfg150);
+    ok(Server.balanceFor(store150, 'jogador150') === 0,
+      'chargeback após refund não reverte de novo');
+
+    /* dia150 sem envs: indisponível claro, dia300 intacto */
+    const storeSem150 = Server.emptyStore();
+    const chargeSem150 = await Server.createCharge(storeSem150, {
+      intentId: 'intent_sem150_123', callbackToken: 'cb_sem150_123456',
+      playerId: 'jogador-sem150', packageId: 'dia150', payer,
+      fingerprint: 'device-fingerprint-sem150'
+    }, cfg, Server.createCaktoClient(cfg));
+    ok(chargeSem150.status === 503 &&
+      chargeSem150.body.reason === 'payment_not_activated' &&
+      chargeSem150.body.packageId === 'dia150' &&
+      chargeSem150.body.missing.includes('CAKTO_PRODUCT_ID_DIA150') &&
+      chargeSem150.body.missing.includes('CAKTO_OFFER_ID_DIA150') &&
+      Server.balanceFor(storeSem150, 'jogador-sem150') === 0,
+      'dia150 sem envs responde 503 com faltantes, sem crédito');
+    ok(Server.missingPaymentConfig(cfg).length === 0 &&
+      Server.packagesHealth(cfg).find(p => p.id === 'dia300').configured &&
+      !Server.packagesHealth(cfg).find(p => p.id === 'dia150').configured,
+      'dia300 continua configurado com dia150 indisponível');
+    const invalidPkg = await Server.createCharge(Server.emptyStore(), {
+      intentId: 'intent_invalido_1', callbackToken: 'cb_invalido_12345',
+      playerId: 'jogador-x', packageId: 'dia999', payer,
+      fingerprint: 'device-fingerprint-x'
+    }, cfg150, Server.createCaktoClient(cfg150));
+    ok(invalidPkg.status === 422 && invalidPkg.body.reason === 'pacote_invalido',
+      'packageId desconhecido é recusado');
 
     const corrupt = path.join(tmp, 'corrupt.json');
     fs.writeFileSync(corrupt, '{quebrado');

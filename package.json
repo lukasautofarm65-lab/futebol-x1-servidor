@@ -2,7 +2,7 @@
   "name": "x1-arena-recarga-teste-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Servidor separado de recarga Pix Cakto do X1 ARENA TESTE (300 diamantes / R$ 10). Nao e o servidor principal.",
+  "description": "Servidor separado de recarga Pix Cakto do X1 ARENA TESTE (150 diamantes / R$ 5 e 300 diamantes / R$ 10). Nao e o servidor principal.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

@@ -7,7 +7,35 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const PACKAGE = Object.freeze({ id: 'dia300', diamonds: 300, priceCents: 1000 });
+const PACKAGES = Object.freeze({
+  dia150: Object.freeze({ id: 'dia150', diamonds: 150, priceCents: 500 }),
+  dia300: Object.freeze({ id: 'dia300', diamonds: 300, priceCents: 1000 })
+});
+const PACKAGE = PACKAGES.dia300;
+function packageById(id) { return PACKAGES[id] || null; }
+/* packageId ausente = dia300 (compatibilidade); presente e desconhecido
+   retorna null para a rota responder pacote_invalido. */
+function resolvePackageId(value) {
+  if (value == null || value === '') return PACKAGE.id;
+  return PACKAGES[value] ? value : null;
+}
+function packageConfig(cfg, packageId) {
+  const fromPackages = (cfg && cfg.packages && cfg.packages[packageId]) || {};
+  if (packageId === 'dia300') {
+    /* Campos legados (productId/offerId/checkoutUrl) mandam no dia300;
+       configFromEnv já os preenche de CAKTO_*_DIA300 com fallback legado. */
+    return {
+      productId: (cfg && cfg.productId) || fromPackages.productId || '',
+      offerId: (cfg && cfg.offerId) || fromPackages.offerId || '',
+      checkoutUrl: (cfg && cfg.checkoutUrl) || fromPackages.checkoutUrl || ''
+    };
+  }
+  return {
+    productId: fromPackages.productId || '',
+    offerId: fromPackages.offerId || '',
+    checkoutUrl: fromPackages.checkoutUrl || ''
+  };
+}
 
 function configFromEnv(env = process.env) {
   const rawPort = Number(env.PORT || 8787);
@@ -20,10 +48,25 @@ function configFromEnv(env = process.env) {
     clientId: env.CAKTO_CLIENT_ID || '',
     clientSecret: env.CAKTO_CLIENT_SECRET || '',
     webhookSecret: env.CAKTO_WEBHOOK_SECRET || '',
-    productId: env.CAKTO_PRODUCT_ID || '11429553-f7b0-4122-a970-1c1e71374deb',
+    productId: env.CAKTO_PRODUCT_ID_DIA300 || env.CAKTO_PRODUCT_ID ||
+      '11429553-f7b0-4122-a970-1c1e71374deb',
     offerId: env.CAKTO_OFFER_ID_DIA300 || '',
     checkoutUrl: env.CAKTO_CHECKOUT_URL_DIA300 ||
       'https://pay.cakto.com.br/iax7o8t_1467932',
+    packages: {
+      dia150: {
+        productId: env.CAKTO_PRODUCT_ID_DIA150 || '',
+        offerId: env.CAKTO_OFFER_ID_DIA150 || '',
+        checkoutUrl: env.CAKTO_CHECKOUT_URL_DIA150 || ''
+      },
+      dia300: {
+        productId: env.CAKTO_PRODUCT_ID_DIA300 || env.CAKTO_PRODUCT_ID ||
+          '11429553-f7b0-4122-a970-1c1e71374deb',
+        offerId: env.CAKTO_OFFER_ID_DIA300 || '',
+        checkoutUrl: env.CAKTO_CHECKOUT_URL_DIA300 ||
+          'https://pay.cakto.com.br/iax7o8t_1467932'
+      }
+    },
     pixExpiresIn: Math.max(60, Number(env.CAKTO_PIX_EXPIRES_IN || 900)),
     queryOrderOnStatus: env.CAKTO_QUERY_ORDER_ON_STATUS === 'true',
     storeFile: env.RECARGA_STORE_FILE || path.join(__dirname, 'recarga-store.json'),
@@ -126,11 +169,17 @@ function validCallbackToken(value) {
 }
 function createIntent(store, playerId, opts = {}) {
   if (!playerId) throw new Error('playerId_obrigatorio');
+  const pkg = packageById(resolvePackageId(opts.packageId));
+  if (!pkg) {
+    const err = new Error('pacote_invalido');
+    err.status = 422;
+    throw err;
+  }
   const callbackToken = opts.callbackToken || token('cb');
   if (!validCallbackToken(callbackToken)) throw new Error('callback_invalido');
   const existing = store.intents.find(i => i.callbackToken === callbackToken);
   if (existing) {
-    if (String(existing.playerId) !== String(playerId) || existing.packageId !== PACKAGE.id) {
+    if (String(existing.playerId) !== String(playerId) || existing.packageId !== pkg.id) {
       const err = new Error('callback_em_uso');
       err.status = 409;
       throw err;
@@ -141,7 +190,7 @@ function createIntent(store, playerId, opts = {}) {
     id: opts.intentId && /^intent_[A-Za-z0-9_-]{8,200}$/.test(opts.intentId)
       ? opts.intentId : token('intent'),
     callbackToken, playerId: String(playerId),
-    packageId: PACKAGE.id, diamonds: PACKAGE.diamonds, priceCents: PACKAGE.priceCents,
+    packageId: pkg.id, diamonds: pkg.diamonds, priceCents: pkg.priceCents,
     status: 'pending', source: opts.source || 'server',
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     checkoutOpenedAt: opts.checkoutOpenedAt || null, orderId: null,
@@ -158,13 +207,15 @@ function createIntent(store, playerId, opts = {}) {
   }
   store.intents.push(intent);
   appendLedger(store, { key: 'intent:' + intent.id, type: 'intent_created', intentId: intent.id,
-    playerId: intent.playerId, packageId: PACKAGE.id, diamonds: 0, priceCents: PACKAGE.priceCents });
+    playerId: intent.playerId, packageId: pkg.id, diamonds: 0, priceCents: pkg.priceCents });
   return intent;
 }
 function registerClientIntent(store, body, cfg) {
-  if (body.packageId && body.packageId !== PACKAGE.id) {
+  const packageId = resolvePackageId(body.packageId);
+  if (!packageId) {
     return { status: 422, body: { ok: false, reason: 'pacote_invalido' } };
   }
+  const pkg = PACKAGES[packageId];
   if (!validCallbackToken(body.callbackToken)) {
     return { status: 422, body: { ok: false, reason: 'callback_invalido' } };
   }
@@ -174,6 +225,7 @@ function registerClientIntent(store, body, cfg) {
     intent = createIntent(store, body.playerId, {
       callbackToken: body.callbackToken,
       intentId: body.intentId,
+      packageId,
       source: 'cakto_api_pix',
       checkoutOpenedAt: body.checkoutOpenedAt || null
     });
@@ -184,8 +236,9 @@ function registerClientIntent(store, body, cfg) {
   return { status: existed ? 200 : 201, body: {
     ok: true, duplicate: existed, intentId: intent.id,
     callbackToken: intent.callbackToken, status: intent.status,
-    packageId: PACKAGE.id, diamonds: PACKAGE.diamonds, priceCents: PACKAGE.priceCents,
-    checkoutUrl: checkoutUrl(cfg.checkoutUrl, intent.callbackToken), reconciled
+    packageId: pkg.id, diamonds: pkg.diamonds, priceCents: pkg.priceCents,
+    checkoutUrl: checkoutUrl(packageConfig(cfg, pkg.id).checkoutUrl,
+      intent.callbackToken), reconciled
   } };
 }
 function checkoutUrl(base, callbackToken) {
@@ -219,23 +272,47 @@ function validateWebhook(store, payload, cfg, allowOrphan) {
   }
   const productId = String((data.product && data.product.id) || data.productId || '');
   const offerId = String((data.offer && data.offer.id) || data.offerId || '');
-  if (cfg.productId && productId !== String(cfg.productId)) {
-    return { error: { status: 422, body: { ok: false, reason: 'produto_invalido' } } };
+  const intent = store.intents.find(i => i.callbackToken === callback);
+  /* Com intenção, valida produto/oferta/base do pacote DELA (total final
+     pode incluir taxa: 599/1099). Sem intenção (órfão), aceita somente se
+     casar por completo com algum pacote configurado. */
+  const candidates = intent
+    ? [PACKAGES[intent.packageId] || PACKAGE]
+    : Object.values(PACKAGES);
+  let pkg = null;
+  let failure = 'produto_invalido';
+  for (const candidate of candidates) {
+    const pcfg = packageConfig(cfg, candidate.id);
+    if (pcfg.productId && productId !== String(pcfg.productId)) {
+      if (intent) failure = 'produto_invalido';
+      continue;
+    }
+    if (pcfg.offerId && offerId !== String(pcfg.offerId)) {
+      failure = 'oferta_invalida';
+      continue;
+    }
+    if (amountCents(data) !== candidate.priceCents) {
+      failure = 'valor_invalido';
+      continue;
+    }
+    if (!intent && (!pcfg.productId || !pcfg.offerId)) {
+      /* Órfão de pacote sem produto/oferta configurados não é confiável. */
+      failure = 'produto_invalido';
+      continue;
+    }
+    pkg = candidate;
+    break;
   }
-  if (cfg.offerId && offerId !== String(cfg.offerId)) {
-    return { error: { status: 422, body: { ok: false, reason: 'oferta_invalida' } } };
-  }
-  if (amountCents(data) !== PACKAGE.priceCents) {
-    return { error: { status: 422, body: { ok: false, reason: 'valor_invalido' } } };
+  if (!pkg) {
+    return { error: { status: 422, body: { ok: false, reason: failure } } };
   }
   if (kind === 'approved' && !['paid', 'approved'].includes(String(data.status))) {
     return { error: { status: 422, body: { ok: false, reason: 'status_nao_pago' } } };
   }
-  const intent = store.intents.find(i => i.callbackToken === callback);
   if (!intent && !allowOrphan) {
     return { error: { status: 404, body: { ok: false, reason: 'callback_nao_encontrado' } } };
   }
-  return { event, data, kind, callback, intent,
+  return { event, data, kind, callback, intent, pkg,
     orderId: String(data.id || ''), amounts: caktoAmounts(data) };
 }
 function rememberProcessedOrder(store, orderId, event, intentId, result) {
@@ -270,10 +347,12 @@ function applyValidatedWebhook(store, v) {
     intent.updatedAt = new Date().toISOString();
     const credited = appendLedger(store, { key: 'credit:' + intent.id, type: 'credit',
       intentId: intent.id, orderId: intent.orderId, playerId: intent.playerId,
-      packageId: PACKAGE.id, diamonds: PACKAGE.diamonds, priceCents: PACKAGE.priceCents });
+      packageId: intent.packageId, diamonds: intent.diamonds,
+      priceCents: intent.priceCents });
     rememberProcessedOrder(store, orderId, event, intent.id, 'credited');
     return { status: 200, body: { ok: true, duplicate: !credited,
-      intentId: intent.id, diamonds: PACKAGE.diamonds } };
+      intentId: intent.id, packageId: intent.packageId,
+      diamonds: intent.diamonds } };
   }
   if (intent.status === kind) {
     rememberProcessedOrder(store, orderId, event, intent.id, 'duplicate');
@@ -300,8 +379,8 @@ function applyValidatedWebhook(store, v) {
   intent.status = kind; intent.updatedAt = new Date().toISOString();
   const reversed = appendLedger(store, { key: 'reverse:' + intent.id, type: kind,
     intentId: intent.id, orderId: orderId || intent.orderId,
-    playerId: intent.playerId, packageId: PACKAGE.id,
-    diamonds: -PACKAGE.diamonds, priceCents: PACKAGE.priceCents });
+    playerId: intent.playerId, packageId: intent.packageId,
+    diamonds: -intent.diamonds, priceCents: intent.priceCents });
   rememberProcessedOrder(store, orderId, event, intent.id, 'reversed');
   return { status: 200, body: { ok: true, duplicate: !reversed, intentId: intent.id } };
 }
@@ -396,13 +475,33 @@ function payerHash(payer, fingerprint) {
     String(fingerprint || '')
   ])).digest('hex');
 }
-function missingPaymentConfig(cfg) {
+function missingPaymentConfig(cfg, packageId = PACKAGE.id) {
+  const pcfg = packageConfig(cfg, packageId);
+  const suffix = packageId === 'dia150' ? 'DIA150' : 'DIA300';
   const missing = [];
   if (!cfg.clientId) missing.push('CAKTO_CLIENT_ID');
   if (!cfg.clientSecret) missing.push('CAKTO_CLIENT_SECRET');
-  if (!cfg.offerId) missing.push('CAKTO_OFFER_ID_DIA300');
+  if (!pcfg.productId) missing.push('CAKTO_PRODUCT_ID_' + suffix);
+  if (!pcfg.offerId) missing.push('CAKTO_OFFER_ID_' + suffix);
   if (!cfg.webhookSecret) missing.push('CAKTO_WEBHOOK_SECRET');
   return missing;
+}
+function packagesHealth(cfg) {
+  return Object.values(PACKAGES).map(pkg => {
+    const pcfg = packageConfig(cfg, pkg.id);
+    const missing = missingPaymentConfig(cfg, pkg.id);
+    if (!pcfg.checkoutUrl) {
+      missing.push('CAKTO_CHECKOUT_URL_' +
+        (pkg.id === 'dia150' ? 'DIA150' : 'DIA300'));
+    }
+    return {
+      id: pkg.id, diamonds: pkg.diamonds, priceCents: pkg.priceCents,
+      /* Pronto para gerar Pix: credenciais + produto + oferta do pacote.
+         Checkout hospedado é só fallback e não bloqueia o Pix no jogo. */
+      configured: missingPaymentConfig(cfg, pkg.id).length === 0,
+      missing
+    };
+  });
 }
 function safeCaktoErrorText(value, cfg, maxLength, extraSensitive) {
   if (Array.isArray(value)) {
@@ -535,7 +634,8 @@ function createCaktoClient(cfg) {
           docType: 'cpf',
           docNumber: payer.docNumber
         },
-        items: [{ offerId: cfg.offerId, quantity: 1, offerType: 'main' }],
+        items: [{ offerId: packageConfig(cfg, intent.packageId).offerId,
+          quantity: 1, offerType: 'main' }],
         metadata: { sck: intent.callbackToken, utm_source: 'x1_arena_teste' },
         pixExpiresIn: cfg.pixExpiresIn || 900
       })
@@ -583,18 +683,23 @@ function sanitizeOffer(raw) {
     type: o.type == null ? null : String(o.type)
   };
 }
-async function diagnoseOffers(cfg, client) {
+async function diagnoseOffers(cfg, client, packageId = PACKAGE.id) {
+  const pkg = PACKAGES[packageId] || PACKAGE;
+  const pcfg = packageConfig(cfg, pkg.id);
   const missing = [];
   if (!cfg.clientId) missing.push('CAKTO_CLIENT_ID');
   if (!cfg.clientSecret) missing.push('CAKTO_CLIENT_SECRET');
-  if (!cfg.productId) missing.push('CAKTO_PRODUCT_ID');
+  if (!pcfg.productId) {
+    missing.push(pkg.id === 'dia150'
+      ? 'CAKTO_PRODUCT_ID_DIA150' : 'CAKTO_PRODUCT_ID');
+  }
   if (missing.length) {
     // Diagnóstico admin é um relatório para a página: HTTP 200 + ok:false
     // evita que proxy/CDN substitua o corpo JSON de respostas 5xx.
     return { status: 200, body: { ok: false, reason: 'diagnostico_nao_configurado', missing } };
   }
   let result;
-  try { result = await client.listOffers(cfg.productId); }
+  try { result = await client.listOffers(pcfg.productId); }
   catch (err) {
     const reason = err && (err.reason === 'cakto_oauth_falhou' ||
       err.reason === 'cakto_indisponivel') ? err.reason : 'cakto_indisponivel';
@@ -620,20 +725,22 @@ async function diagnoseOffers(cfg, client) {
     : Array.isArray(data.data) ? data.data : [];
   const offers = rows.map(sanitizeOffer).filter(o => o.id);
   const candidates = offers.filter(o =>
-    o.status === 'active' && o.price === PACKAGE.priceCents / 100 &&
-    (!o.productId || o.productId === String(cfg.productId)));
+    o.status === 'active' && o.price === pkg.priceCents / 100 &&
+    (!o.productId || o.productId === String(pcfg.productId)));
   const recommended = candidates.find(o => o.isDefault) ||
     (candidates.length === 1 ? candidates[0] : null);
-  return { status: 200, body: { ok: true, productId: String(cfg.productId),
+  return { status: 200, body: { ok: true, packageId: pkg.id,
+    productId: String(pcfg.productId),
     offers, recommendedOfferId: recommended ? recommended.id : null,
-    configuredOfferId: cfg.offerId || null,
-    configuredOfferMatches: cfg.offerId
-      ? offers.some(o => o.id === String(cfg.offerId)) : false } };
+    configuredOfferId: pcfg.offerId || null,
+    configuredOfferMatches: pcfg.offerId
+      ? offers.some(o => o.id === String(pcfg.offerId)) : false } };
 }
 function publicCharge(intent, duplicate) {
   return {
     ok: true, duplicate: !!duplicate, intentId: intent.id,
     callbackToken: intent.callbackToken, status: intent.status,
+    packageId: intent.packageId,
     charge: {
       orderId: intent.orderId, status: intent.chargeStatus,
       amountCents: intent.priceCents,
@@ -662,7 +769,8 @@ function safeResponseKeys(value) {
     .filter(key => /^[A-Za-z0-9_.-]{1,64}$/.test(key))
     .slice(0, 50);
 }
-function caktoValidationDetail(data, cfg, extracted) {
+function caktoValidationDetail(data, cfg, extracted, packageId = PACKAGE.id) {
+  const pcfg = packageConfig(cfg, packageId);
   const response = data && typeof data === 'object' && !Array.isArray(data)
     ? data : {};
   const pix = response.pix && typeof response.pix === 'object' &&
@@ -680,11 +788,11 @@ function caktoValidationDetail(data, cfg, extracted) {
       /^[A-Za-z0-9_.-]{1,64}$/.test(response.status)
       ? response.status : null,
     productIdPresent: !!productId,
-    productIdMatch: productId && cfg.productId
-      ? productId === String(cfg.productId) : null,
+    productIdMatch: productId && pcfg.productId
+      ? productId === String(pcfg.productId) : null,
     offerIdPresent: !!offerId,
-    offerIdMatch: offerId && cfg.offerId
-      ? offerId === String(cfg.offerId) : null,
+    offerIdMatch: offerId && pcfg.offerId
+      ? offerId === String(pcfg.offerId) : null,
     topLevelKeys: safeResponseKeys(response),
     pixKeys: safeResponseKeys(pix)
   };
@@ -708,9 +816,12 @@ function caktoChargeFailure(reason, stage, source, cfg, sensitive, validation) {
   return { status: 200, body };
 }
 async function createCharge(store, body, cfg, client) {
-  if (body.packageId && body.packageId !== PACKAGE.id) {
+  const packageId = resolvePackageId(body.packageId);
+  if (!packageId) {
     return { status: 422, body: { ok: false, reason: 'pacote_invalido' } };
   }
+  const pkg = PACKAGES[packageId];
+  const pcfg = packageConfig(cfg, packageId);
   if (!validCallbackToken(body.callbackToken)) {
     return { status: 422, body: { ok: false, reason: 'callback_invalido' } };
   }
@@ -727,6 +838,7 @@ async function createCharge(store, body, cfg, client) {
     intent = createIntent(store, body.playerId, {
       callbackToken: body.callbackToken,
       intentId: body.intentId,
+      packageId,
       source: 'cakto_api_pix'
     });
   } catch (err) {
@@ -746,10 +858,10 @@ async function createCharge(store, body, cfg, client) {
   if (intent.pixQrCode && intent.orderId) {
     return { status: 200, body: publicCharge(intent, true) };
   }
-  const missing = missingPaymentConfig(cfg);
+  const missing = missingPaymentConfig(cfg, packageId);
   if (missing.length) {
     return { status: 503, body: { ok: false, reason: 'payment_not_activated',
-      missing, intentId: intent.id, status: intent.status } };
+      packageId, missing, intentId: intent.id, status: intent.status } };
   }
   if (chargeLocks.has(intent.callbackToken)) return chargeLocks.get(intent.callbackToken);
   const operation = (async () => {
@@ -777,10 +889,10 @@ async function createCharge(store, body, cfg, client) {
     const productId = String((data.product && data.product.id) || data.productId || '');
     const offerId = String((data.offer && data.offer.id) || data.offerId || '');
     const validation = caktoValidationDetail(data, cfg,
-      { orderId, qrCode, productId, offerId });
-    if (!orderId || !qrCode || validation.packageAmountCents !== PACKAGE.priceCents ||
-        (cfg.productId && productId && productId !== String(cfg.productId)) ||
-        (cfg.offerId && offerId && offerId !== String(cfg.offerId)) ||
+      { orderId, qrCode, productId, offerId }, packageId);
+    if (!orderId || !qrCode || validation.packageAmountCents !== pkg.priceCents ||
+        (pcfg.productId && productId && productId !== String(pcfg.productId)) ||
+        (pcfg.offerId && offerId && offerId !== String(pcfg.offerId)) ||
         !['waiting_payment', 'pending'].includes(String(data.status))) {
       return caktoChargeFailure(
         'cakto_resposta_invalida', 'payments', result, cfg, sensitive,
@@ -803,7 +915,8 @@ async function createCharge(store, body, cfg, client) {
 }
 async function refreshStatusFromOrder(store, intent, cfg, client) {
   if (!cfg.queryOrderOnStatus || !intent.orderId || intent.status !== 'pending') return;
-  if (missingPaymentConfig(cfg).length) return;
+  if (missingPaymentConfig(cfg, intent.packageId).length) return;
+  const pcfg = packageConfig(cfg, intent.packageId);
   try {
     const result = await client.getOrder(intent.orderId);
     if (!result.ok) return;
@@ -821,9 +934,11 @@ async function refreshStatusFromOrder(store, intent, cfg, client) {
     }
     if (event) {
       processWebhook(store, { event, data: {
-        id: intent.orderId, status, amount: PACKAGE.priceCents / 100,
+        id: intent.orderId, status, amount: intent.priceCents / 100,
+        baseAmount: intent.priceCents / 100,
         callback: intent.callbackToken,
-        product: { id: cfg.productId }, offer: { id: cfg.offerId, price: 10 }
+        product: { id: pcfg.productId },
+        offer: { id: pcfg.offerId, price: intent.priceCents / 100 }
       } }, cfg);
     }
   } catch (_) {}
@@ -887,6 +1002,14 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
     <strong>RECARGA_INTENT_CREATE_KEY</strong> na Guara. Ela é enviada somente
     para este servidor, não fica salva nesta página e não gera cobrança.</p>
   <form id="form" autocomplete="off">
+    <label for="package">Pacote</label>
+    <input id="package" name="package" type="text" list="packages"
+      value="dia300" autocomplete="off" autocapitalize="none"
+      spellcheck="false" required>
+    <datalist id="packages">
+      <option value="dia150">150 diamantes / R$ 5,00</option>
+      <option value="dia300">300 diamantes / R$ 10,00</option>
+    </datalist>
     <label for="key">Senha admin do servidor de teste</label>
     <input id="key" name="key" type="password" autocomplete="off"
       autocapitalize="none" spellcheck="false" required>
@@ -898,7 +1021,7 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
     <input id="offerId" type="text" readonly>
     <button id="copy" type="button">Copiar offer ID</button>
     <p class="hint">Depois cole esse valor em
-      <strong>CAKTO_OFFER_ID_DIA300</strong> nas variáveis da Guara.</p>
+      <strong id="envName">CAKTO_OFFER_ID_DIA300</strong> nas variáveis da Guara.</p>
     <h2>Ofertas encontradas</h2>
     <pre id="offers"></pre>
   </section>
@@ -906,6 +1029,8 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
 <script>
 (function () {
   var form = document.getElementById('form');
+  var packageInput = document.getElementById('package');
+  var envName = document.getElementById('envName');
   var keyInput = document.getElementById('key');
   var searchButton = document.getElementById('search');
   var status = document.getElementById('status');
@@ -918,11 +1043,15 @@ const ADMIN_OFFERS_PAGE = `<!doctype html>
     event.preventDefault();
     var key = keyInput.value;
     if (!key) return;
+    var pkg = packageInput.value === 'dia150' ? 'dia150' : 'dia300';
+    envName.textContent = pkg === 'dia150'
+      ? 'CAKTO_OFFER_ID_DIA150' : 'CAKTO_OFFER_ID_DIA300';
     searchButton.disabled = true;
     status.textContent = 'Buscando ofertas na Cakto...';
     result.style.display = 'none';
     try {
-      var response = await fetch('/admin/cakto/offers', {
+      var response = await fetch('/admin/cakto/offers' +
+        '?package=' + encodeURIComponent(pkg), {
         method: 'GET',
         headers: { 'x-recarga-key': key },
         cache: 'no-store',
@@ -1062,6 +1191,7 @@ function createServer(cfg = configFromEnv()) {
           status = 200;
           return sendJson(res, status, { ok: true,
             paymentActivated: missing.length === 0, missing,
+            packages: packagesHealth(cfg),
             mode: missing.length ? 'payment_not_activated' : 'cakto_api_pix',
             adminDiagnosticConfigured: Boolean(cfg.intentCreateKey),
             requireCreateKey: Boolean(cfg.requireCreateKey),
@@ -1095,17 +1225,20 @@ function createServer(cfg = configFromEnv()) {
             status = result.status;
             return sendJson(res, status, result.body, cfg);
           }
-          if (body.packageId && body.packageId !== PACKAGE.id) {
+          const packageId = resolvePackageId(body.packageId);
+          if (!packageId) {
             status = 422;
             return sendJson(res, status, { ok: false, reason: 'pacote_invalido' }, cfg);
           }
-          const intent = createIntent(store, body.playerId);
+          const intent = createIntent(store, body.playerId, { packageId });
           saveStore(cfg.storeFile, store);
           status = 201;
           return sendJson(res, status, { ok: true, intentId: intent.id,
-            callbackToken: intent.callbackToken, packageId: PACKAGE.id,
-            diamonds: PACKAGE.diamonds, priceCents: PACKAGE.priceCents,
-            checkoutUrl: checkoutUrl(cfg.checkoutUrl, intent.callbackToken) });
+            callbackToken: intent.callbackToken, packageId: intent.packageId,
+            diamonds: intent.diamonds, priceCents: intent.priceCents,
+            checkoutUrl: checkoutUrl(
+              packageConfig(cfg, intent.packageId).checkoutUrl,
+              intent.callbackToken) });
         }
         if (req.method === 'GET' && url.pathname === '/admin/offers-page') {
           status = 200;
@@ -1128,7 +1261,13 @@ function createServer(cfg = configFromEnv()) {
             status = 401;
             return sendJson(res, status, { ok: false, reason: 'nao_autorizado' }, cfg);
           }
-          const result = await diagnoseOffers(cfg, client);
+          const packageId = resolvePackageId(url.searchParams.get('package'));
+          if (!packageId) {
+            status = 422;
+            return sendJson(res, status,
+              { ok: false, reason: 'pacote_invalido' }, cfg);
+          }
+          const result = await diagnoseOffers(cfg, client, packageId);
           status = result.status;
           return sendJson(res, status, result.body, cfg);
         }
@@ -1151,6 +1290,8 @@ function createServer(cfg = configFromEnv()) {
           status = 200;
           return sendJson(res, status, { ok: true, status: intent.status,
             chargeStatus: intent.chargeStatus, orderId: intent.orderId,
+            packageId: intent.packageId, priceCents: intent.priceCents,
+            finalAmountCents: intent.caktoAmountCents ?? intent.priceCents,
             diamonds: intent.diamonds, balance: balanceFor(store, intent.playerId),
             pixExpiresAt: intent.pixExpiresAt });
         }
@@ -1170,8 +1311,8 @@ function createServer(cfg = configFromEnv()) {
       } catch (err) {
         status = err && err.status ? err.status : 400;
         const safeReasons = ['playerId_obrigatorio', 'callback_invalido',
-          'callback_em_uso', 'intencao_duplicada', 'store_corrompido',
-          'store_indisponivel'];
+          'callback_em_uso', 'intencao_duplicada', 'pacote_invalido',
+          'store_corrompido', 'store_indisponivel'];
         const reason = err && safeReasons.includes(err.message)
           ? err.message : 'requisicao_invalida';
         if (reason.startsWith('store_')) status = 503;
@@ -1203,8 +1344,9 @@ if (require.main === module) {
     process.on(signal, () => server.close(() => process.exit(0)));
   }
 }
-module.exports = { PACKAGE, configFromEnv, emptyStore, loadStore, saveStore,
-  storeStatus, createIntent, registerClientIntent,
+module.exports = { PACKAGE, PACKAGES, packageById, resolvePackageId,
+  packageConfig, packagesHealth, configFromEnv, emptyStore, loadStore,
+  saveStore, storeStatus, createIntent, registerClientIntent,
   processWebhook, reconcileOrphanWebhooks, validCallbackToken, validatePayer,
   missingPaymentConfig, createCaktoClient, createCharge, diagnoseOffers,
   sanitizeOffer, sanitizeCaktoError, expireIntentIfNeeded, ADMIN_OFFERS_PAGE,
