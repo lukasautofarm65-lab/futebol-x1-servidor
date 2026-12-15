@@ -2,11 +2,11 @@
   "name": "x1-arena-recarga-teste-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Servidor separado de recarga Pix do X1 ARENA TESTE (Cakto 150/R$5 e 300/R$10; PushinPay 150/R$7,50 e 300/R$15). Nao e o servidor principal.",
+  "description": "Servidor separado de recarga Pix PushinPay do X1 ARENA TESTE (150/R$7,50 e 300/R$15). Nao e o servidor principal.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/server.test.js && node test/pushinpay.test.js"
+    "test": "node test/pushinpay.test.js"
   },
   "engines": {
     "node": ">=18"

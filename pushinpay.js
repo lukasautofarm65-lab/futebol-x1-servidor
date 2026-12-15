@@ -18,7 +18,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 /* Preços PushinPay (confirmar com Lucas): 150/R$7,50 e 300/R$15,00.
-   Diferem dos preços Cakto de teste (150/R$5, 300/R$10) de propósito:
+   Preços definidos para a PushinPay;
    a taxa fixa por venda pesa mais no pacote menor. */
 const PUSHIN_PACKAGES = Object.freeze({
   dia150: Object.freeze({ id: 'dia150', diamonds: 150, priceCents: 750 }),
