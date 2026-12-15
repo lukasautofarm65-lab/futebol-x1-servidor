@@ -1754,6 +1754,14 @@ function normalizePlayer(p, auditIn) {
     : [];
   p.friends = idList(p.friends);
   p.blocked = idList(p.blocked);
+  // v2.66 amigos: pedidos recebidos + oponentes recentes
+  p.friendRequests = idList(p.friendRequests)
+    .filter(id => !p.friends.includes(id) && !p.blocked.includes(id));
+  p.recentOpponents = (Array.isArray(p.recentOpponents)
+    ? p.recentOpponents : [])
+    .filter(r => r && typeof r.id === 'string' && r.id && r.id !== p.id)
+    .map(r => ({ id: r.id, at: Number.isFinite(r.at) ? r.at : 0 }))
+    .slice(0, 20);
   const m = (p.missions && typeof p.missions === 'object') ? p.missions : {};
   p.missions = {
     day: typeof m.day === 'string' ? m.day : '',
@@ -2899,6 +2907,9 @@ function sendAuthOk(client, player, extra) {
     playerId: player.id, googleEnabled: GOOGLE_CONFIGURED,
     minClientVersion: MIN_CLIENT_VERSION, // v2.04
     profile: profileOf(player) }, extra || {}));
+  sendFriends(client, player); // v2.66 badge/lista ao entrar
+  for (const fid of player.friends || [])
+    pushFriends(rankedDb.players[fid]); // v2.66 online real
   // resultados que chegaram com o jogador offline
   const notices = rankedDb.pendingNotices[player.id] || [];
   if (notices.length) {
@@ -2943,16 +2954,71 @@ function sendWallet(client, player, reward, extra) {
   if (reward) out.reward = reward;
   wsSend(client.socket, out);
 }
+// v2.66: visao publica de um jogador p/ listas de amigos
+// (skin equipada, clube e patente reais; sem pais/bandeira).
+function friendView(f) {
+  const club = clubOfPlayer(f);
+  return { id: f.id, name: f.name, points: f.points,
+    rankName: rankNameFor(f.points),
+    skin: (f.equippedSkin && SKIN_CATALOG[f.equippedSkin])
+      ? f.equippedSkin : null,
+    clubName: club ? club.name : null,
+    online: isOnline(f.id) };
+}
+function friendsPayload(player) {
+  const view = id => rankedDb.players[id]
+    ? friendView(rankedDb.players[id]) : null;
+  const friends = player.friends.map(view).filter(Boolean)
+    .sort((a, b) => (b.online - a.online) ||
+      a.name.localeCompare(b.name));
+  const requests = (player.friendRequests || []).map(view)
+    .filter(Boolean);
+  const pendingOut = new Set(Object.values(rankedDb.players)
+    .filter(p => (p.friendRequests || []).includes(player.id))
+    .map(p => p.id));
+  const suggested = (player.recentOpponents || [])
+    .filter(r => !player.friends.includes(r.id) &&
+      !(player.friendRequests || []).includes(r.id) &&
+      !player.blocked.includes(r.id) &&
+      !(rankedDb.players[r.id] &&
+        rankedDb.players[r.id].blocked.includes(player.id)))
+    .map(r => { const v = view(r.id);
+      if (v) v.requested = pendingOut.has(r.id); return v; })
+    .filter(Boolean);
+  return { t: 'rank_friends', friends, requests, suggested,
+    pendingOut: [...pendingOut],
+    blocked: player.blocked.filter(id => rankedDb.players[id]),
+    blockedView: player.blocked.map(view).filter(Boolean) };
+}
 function sendFriends(client, player) {
-  const friends = [];
-  for (const id of player.friends) {
-    const f = rankedDb.players[id];
-    if (!f) continue; // referencia morta nao aparece
-    friends.push({ id: f.id, name: f.name, points: f.points,
-      rankName: rankNameFor(f.points), online: isOnline(f.id) });
+  wsSend(client.socket, friendsPayload(player));
+}
+// v2.66: empurra a lista atualizada p/ todas as conexoes de
+// um jogador (badge/pedido/online mudam sem ele pedir).
+function pushFriends(player) {
+  if (!player) return;
+  const payload = friendsPayload(player);
+  for (const c of clients)
+    if (c.accountId === player.id && !c.gone)
+      wsSend(c.socket, payload);
+}
+function friendNotice(player, kind, fromName) {
+  for (const c of clients)
+    if (c.accountId === player.id && !c.gone)
+      wsSend(c.socket, { t: 'friend_notice', kind, fromName });
+}
+// v2.66: registra oponente recente dos dois lados (sugeridos)
+function recordRecentOpponents(aId, bId) {
+  if (!aId || !bId || aId === bId) return;
+  const now = Date.now();
+  for (const [meId, oppId] of [[aId, bId], [bId, aId]]) {
+    const me = rankedDb.players[meId];
+    if (!me || !rankedDb.players[oppId]) continue;
+    me.recentOpponents = [{ id: oppId, at: now }]
+      .concat((me.recentOpponents || [])
+        .filter(r => r.id !== oppId)).slice(0, 20);
   }
-  wsSend(client.socket, { t: 'rank_friends', friends,
-    blocked: player.blocked.filter(id => rankedDb.players[id]) });
+  scheduleSaveRankedDb();
 }
 // Jogador autenticado ou erro padrao (null). Todas as mensagens
 // novas exigem auth e passam pelo rate-limit rank_* existente.
@@ -3430,16 +3496,105 @@ function handleRankMessage(client, msg) {
           target.blocked.includes(player.id))
         return rankError(client, 'blocked',
           'Não foi possível adicionar esse jogador.');
-      player.friends.push(target.id);
-      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
+      // v2.66: se ele ja te pediu, adicionar = aceitar (mutuo)
+      if ((player.friendRequests || []).includes(target.id)) {
+        player.friendRequests = player.friendRequests
+          .filter(id => id !== target.id);
+        if (!player.friends.includes(target.id))
+          player.friends.push(target.id);
+        if (!target.friends.includes(player.id))
+          target.friends.push(player.id);
+        scheduleSaveRankedDb();
+        pushFriends(target);
+        friendNotice(target, 'accepted', player.name);
+        return sendFriends(client, player);
+      }
+      if ((target.friendRequests || []).includes(player.id))
+        return rankError(client, 'pending',
+          'Pedido já enviado. Aguardando ele aceitar.');
+      target.friendRequests = target.friendRequests || [];
+      target.friendRequests.push(player.id);
+      scheduleSaveRankedDb();
+      pushFriends(target); // badge sobe na hora p/ ele
+      friendNotice(target, 'request', player.name);
       return sendFriends(client, player);
     }
     case 'rank_friend_remove': { // v2.04 (idempotente)
       const player = requirePlayer(client);
       if (!player) return;
-      player.friends = player.friends.filter(id => id !== String(msg.id || ''));
-      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
+      const rid = String(msg.id || '');
+      player.friends = player.friends.filter(id => id !== rid);
+      const other = rankedDb.players[rid]; // v2.66 mutuo
+      if (other) {
+        other.friends = other.friends.filter(id => id !== player.id);
+        pushFriends(other);
+      }
+      scheduleSaveRankedDb();
       return sendFriends(client, player);
+    }
+    case 'rank_friend_accept': { // v2.66
+      const player = requirePlayer(client);
+      if (!player) return;
+      const id = String(msg.id || '');
+      const target = rankedDb.players[id];
+      if (!target || !(player.friendRequests || []).includes(id))
+        return rankError(client, 'not_found',
+          'Esse pedido não existe mais.');
+      player.friendRequests = player.friendRequests
+        .filter(x => x !== id);
+      if (!player.friends.includes(id)) player.friends.push(id);
+      if (!target.friends.includes(player.id))
+        target.friends.push(player.id);
+      scheduleSaveRankedDb();
+      pushFriends(target);
+      friendNotice(target, 'accepted', player.name);
+      return sendFriends(client, player);
+    }
+    case 'rank_friend_reject': { // v2.66
+      const player = requirePlayer(client);
+      if (!player) return;
+      const id = String(msg.id || '');
+      player.friendRequests = (player.friendRequests || [])
+        .filter(x => x !== id);
+      scheduleSaveRankedDb();
+      if (rankedDb.players[id]) pushFriends(rankedDb.players[id]);
+      return sendFriends(client, player);
+    }
+    case 'friend_invite': { // v2.66 convite p/ sala privada X1
+      const player = requirePlayer(client);
+      if (!player) return;
+      const target = rankedDb.players[String(msg.id || '')];
+      if (!target)
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      const isFriend = player.friends.includes(target.id);
+      const isRecent = (player.recentOpponents || [])
+        .some(r => r.id === target.id);
+      if (!isFriend && !isRecent)
+        return rankError(client, 'not_friend',
+          'Só dá pra convidar amigos ou quem já jogou com você.');
+      if (player.blocked.includes(target.id) ||
+          target.blocked.includes(player.id))
+        return rankError(client, 'blocked',
+          'Não foi possível convidar esse jogador.');
+      const targetClient = [...clients].find(c =>
+        c.accountId === target.id && !c.gone);
+      if (!targetClient)
+        return rankError(client, 'offline',
+          target.name + ' está offline agora.');
+      if (targetClient.match)
+        return rankError(client, 'in_match',
+          target.name + ' já está em partida.');
+      // reaproveita sala privada esperando ou cria uma nova
+      if (!client.room) createRoom(client, 'private');
+      const room = client.room;
+      if (!room || room.visibility !== 'private' || room.match ||
+          room.players[1])
+        return rankError(client, 'room_busy',
+          'Saia da sala atual para convidar.');
+      wsSend(targetClient.socket, { t: 'friend_invite',
+        fromName: player.name, code: room.code });
+      return wsSend(client.socket, { t: 'friend_invite_sent',
+        toName: target.name, code: room.code });
     }
     case 'rank_block': { // v2.04: sai dos amigos, barra pareamento
       const player = requirePlayer(client);
@@ -3450,6 +3605,17 @@ function handleRankMessage(client, msg) {
       if (!rankedDb.players[id])
         return rankError(client, 'not_found', 'Jogador não encontrado.');
       player.friends = player.friends.filter(f => f !== id);
+      player.friendRequests = (player.friendRequests || [])
+        .filter(f => f !== id); // v2.66
+      const blockedOther = rankedDb.players[id];
+      if (blockedOther) { // v2.66 mutuo + limpa pedido dele
+        blockedOther.friends = blockedOther.friends
+          .filter(f => f !== player.id);
+        blockedOther.friendRequests =
+          (blockedOther.friendRequests || [])
+            .filter(f => f !== player.id);
+        pushFriends(blockedOther);
+      }
       if (!player.blocked.includes(id)) player.blocked.push(id);
       scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendFriends(client, player);
@@ -3481,6 +3647,10 @@ function handleRankMessage(client, msg) {
       for (const other of Object.values(rankedDb.players)) {
         other.friends = other.friends.filter(f => f !== id);
         other.blocked = other.blocked.filter(b => b !== id);
+        other.friendRequests = (other.friendRequests || [])
+          .filter(f => f !== id); // v2.66
+        other.recentOpponents = (other.recentOpponents || [])
+          .filter(r => r.id !== id); // v2.66
       }
       // auditoria/partidas antigas ficam como registro minimo
       // (sem o jogador, nao expoem perfil nem permitem login)
@@ -3769,6 +3939,7 @@ function handleMatchEmoji(client, msg) {
 }
 function startRoomMatch(room) {
   const [a, b] = room.players;
+  recordRecentOpponents(a.accountId, b.accountId); // v2.66
   const m = new Match(a, b);
   room.match = m;
   m.onEnd = () => { // v1.75: fim autoritativo libera a sala p/ revanche
@@ -4527,6 +4698,8 @@ server.on('upgrade', (req, socket) => {
       case 'rank_equip_item': case 'rank_toggle_favorite':
       case 'rank_friends':
       case 'rank_friend_add': case 'rank_friend_remove':
+      case 'rank_friend_accept': case 'rank_friend_reject':
+      case 'friend_invite': // v2.66
       case 'rank_block': case 'rank_unblock':
       case 'rank_delete_account':
       case 'ranking_v250': // v2.50
@@ -4541,6 +4714,10 @@ server.on('upgrade', (req, socket) => {
     // passado o prazo, sai de vez e o outro e avisado.
     client.gone = true;
     clients.delete(client);
+    // v2.66: amigos veem offline na hora
+    if (client.accountId && rankedDb.players[client.accountId])
+      for (const fid of rankedDb.players[client.accountId].friends)
+        pushFriends(rankedDb.players[fid]);
     removeFromQueue(client, false); // v2.02: desconexao sai da fila
     // v1.75: sem fantasma — input zerado na queda (antes o
     // desconectado corria/chutava com o ultimo input por 30s)
