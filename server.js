@@ -1731,6 +1731,7 @@ function normalizePlayer(p, auditIn) {
   // valido e preservado (saldo 0 continua 0).
   const nonNegInt = (v, dflt) => Number.isFinite(v)
     ? Math.max(0, Math.floor(v)) : dflt;
+  p.xp = Math.min(10000000, nonNegInt(p.xp, 0)); // v2.74 nivel publico
   p.coins = nonNegInt(p.coins, START_COINS);
   p.diamonds = nonNegInt(p.diamonds, START_DIAMONDS);
   migrateLegacySkins(p, auditIn); // v2.12 reembolso + catalogo novo
@@ -2154,6 +2155,7 @@ function createAccount(name, google) {
     email: google && google.emailVerified ? google.email : null,
     stats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0, peakPoints: 0 },
     casualStats: { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0 },
+    xp: 0, // v2.74 nivel sincronizado do cliente
     achievements: {}, history: [], recentMatches: [],
     evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
@@ -3018,6 +3020,63 @@ function sendWallet(client, player, reward, extra) {
   if (reward) out.reward = reward;
   wsSend(client.socket, out);
 }
+// v2.74: XP do nivel vive no cliente (fx1prog); o servidor
+// guarda o maior valor ja visto p/ exibir o nivel no perfil
+// publico. Monotonico: nunca regride, teto anti-abuso.
+function syncPlayerXp(player, msg) {
+  const xp = Number(msg && msg.xp);
+  if (!player || !Number.isFinite(xp)) return;
+  const v = Math.min(10000000, Math.max(0, Math.floor(xp)));
+  if (v > (player.xp || 0)) {
+    player.xp = v;
+    scheduleSaveRankedDb();
+  }
+}
+// v2.74: perfil PUBLICO (clique no ranking). So o que ja e
+// visivel no jogo: nome/skin/patente/pontos/posicao/clube/
+// nivel/estatisticas/historico recente. Nada de email,
+// moedas, diamantes, inventario ou missoes.
+function publicProfileOf(target, me) {
+  const club = clubOfPlayer(target);
+  const st = target.stats || { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0 };
+  const cs = target.casualStats || { w: 0, d: 0, l: 0, gf: 0, ga: 0, streak: 0, bestStreak: 0 };
+  const pack = x => ({ w: x.w || 0, d: x.d || 0, l: x.l || 0,
+    played: (x.w || 0) + (x.d || 0) + (x.l || 0),
+    gf: x.gf || 0, ga: x.ga || 0,
+    streak: x.streak || 0, bestStreak: x.bestStreak || 0 });
+  const recent = (target.recentMatches && target.recentMatches.length
+    ? target.recentMatches : (target.history || []))
+    .slice().reverse().slice(0, 8)
+    .map(h => ({ mode: h.mode || 'ranked', at: h.at || 0,
+      result: h.result, score: h.score,
+      oppName: h.oppName || 'Adversário',
+      oppSkin: h.oppSkin ||
+        (rankedDb.players[h.oppId] || {}).equippedSkin || null,
+      delta: h.delta || 0 }));
+  return {
+    id: target.id, name: target.name,
+    points: target.points || 0,
+    rankName: rankNameFor(target.points || 0),
+    position: positionOf(target.id),
+    clubName: club ? club.name : null,
+    clubShield: club ? club.shield : null,
+    equippedSkin: (target.equippedSkin && SKIN_CATALOG[target.equippedSkin])
+      ? target.equippedSkin : null,
+    friendCode: target.id,
+    xp: target.xp || 0,
+    stats: pack(st), casualStats: pack(cs),
+    recentMatches: recent,
+    online: isOnline(target.id),
+    isMe: !!(me && me.id === target.id),
+    isFriend: !!(me && me.friends.includes(target.id)),
+    requestedOut: !!(me &&
+      (target.friendRequests || []).includes(me.id)),
+    requestedIn: !!(me &&
+      (me.friendRequests || []).includes(target.id)),
+    blocked: !!(me && (me.blocked.includes(target.id) ||
+      target.blocked.includes(me.id))),
+  };
+}
 // v2.66: visao publica de um jogador p/ listas de amigos
 // (skin equipada, clube e patente reais; sem pais/bandeira).
 function friendView(f) {
@@ -3102,6 +3161,7 @@ function handleRankAuth(client, msg) {
     if (Date.now() - existing.tokenIssuedAt > SESSION_TTL_MS)
       return rankError(client, 'session_expired',
         'Sua sessão expirou. Entre de novo para continuar.');
+    syncPlayerXp(existing, msg); // v2.74
     attachAccount(client, existing);
     return sendAuthOk(client, existing);
   }
@@ -3112,6 +3172,7 @@ function handleRankAuth(client, msg) {
     const recoveryCode = newRecoveryCode();
     existing.recoveryHash = sha256Hex(recoveryCode);
     saveRankedDb();
+    syncPlayerXp(existing, msg); // v2.74
     attachAccount(client, existing);
     return sendAuthOk(client, existing, { token, recoveryCode });
   }
@@ -3121,6 +3182,7 @@ function handleRankAuth(client, msg) {
     return rankError(client, 'invalid_name',
       'Nome inválido: use de 2 a 24 caracteres, sem < ou >.');
   const created = createAccount(name, null);
+  syncPlayerXp(created.player, msg); // v2.74
   attachAccount(client, created.player);
   return sendAuthOk(client, created.player,
     { token: created.token, recoveryCode: created.recoveryCode });
@@ -3538,6 +3600,24 @@ function handleRankMessage(client, msg) {
       if (!player) return;
       return sendFriends(client, player);
     }
+    case 'rank_public_profile': { // v2.74 clique no ranking
+      const player = requirePlayer(client);
+      if (!player) return;
+      syncPlayerXp(player, msg);
+      const id = String(msg.id || '').trim();
+      const name = String(msg.name || '').trim();
+      let target = id ? rankedDb.players[id] : null;
+      if (!target && name) {
+        const lower = name.toLowerCase();
+        target = Object.values(rankedDb.players)
+          .filter(p => p.name.toLowerCase() === lower)
+          .sort((a, b) => a.createdAt - b.createdAt)[0] || null;
+      }
+      if (!target)
+        return rankError(client, 'not_found', 'Jogador não encontrado.');
+      return wsSend(client.socket, { t: 'rank_public_profile',
+        profile: publicProfileOf(target, player) });
+    }
     case 'rank_friend_add': { // v2.04: NAO mutuo (so quem adiciona)
       const player = requirePlayer(client);
       if (!player) return;
@@ -3630,12 +3710,12 @@ function handleRankMessage(client, msg) {
       const target = rankedDb.players[String(msg.id || '')];
       if (!target)
         return rankError(client, 'not_found', 'Jogador não encontrado.');
-      const isFriend = player.friends.includes(target.id);
-      const isRecent = (player.recentOpponents || [])
-        .some(r => r.id === target.id);
-      if (!isFriend && !isRecent)
-        return rankError(client, 'not_friend',
-          'Só dá pra convidar amigos ou quem já jogou com você.');
+      // v2.74: convite liberado p/ qualquer jogador online
+      // (botao Invite no perfil publico do ranking); bloqueio,
+      // offline e em-partida seguem barrando abaixo.
+      if (target.id === player.id)
+        return rankError(client, 'self',
+          'Você não pode se convidar.');
       if (player.blocked.includes(target.id) ||
           target.blocked.includes(player.id))
         return rankError(client, 'blocked',
@@ -4762,6 +4842,7 @@ server.on('upgrade', (req, socket) => {
       case 'rank_equip_skin': case 'rank_buy_item': // v2.12
       case 'rank_equip_item': case 'rank_toggle_favorite':
       case 'rank_friends':
+      case 'rank_public_profile': // v2.74
       case 'rank_friend_add': case 'rank_friend_remove':
       case 'rank_friend_accept': case 'rank_friend_reject':
       case 'friend_invite': // v2.66
@@ -4855,7 +4936,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   WALLET_FLOOR, applyWalletFloor,
   // v2.50 ranking/clubes (teste)
   CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
-  rankingV250Payload,
+  rankingV250Payload, publicProfileOf, syncPlayerXp, // v2.74
   rankedDb: () => rankedDb, Match, ACTION_R, COLLISION_R,
   CLAIM_PENDING_MS, ACTION_HISTORY_MS, ACTION_HISTORY_MAX, // v2.48 fisica = offline
   // v2.27 performance (teste unitario/integracao)
