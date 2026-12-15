@@ -39,17 +39,16 @@
 // teto acumulado de 64KB + ping limitado + pos-close ignorado,
 // seqBase=max(ack,lastSeq). Regressao: test-audit-v198.js.
 // Protocolo (JSON por WebSocket):
-//   cliente -> {t:"hello", name}            identifica + recebe a lista
-//   cliente -> {t:"create_room", visibility:"public"|"private", name}
-//   cliente -> {t:"join_room", roomId, name}     sala publica da lista
-//   cliente -> {t:"join_code", code, name}       sala privada pelo codigo
-//   cliente -> {t:"leave_room"} | {t:"close_room"} | {t:"start_match"}
+//   cliente -> {t:"hello", name}            identifica
+//   v3.24: sem salas publicas/privadas nem codigo na UI. Sala e
+//   so interna (ranqueada/convite de amigo, invisivel).
+//   cliente -> {t:"join_code", code, name}  aceite interno do convite
+//   cliente -> {t:"leave_room"} | {t:"start_match"}
 //   cliente -> {t:"input", seq, x:-1..1, y:-1..1, kick:bool, pass:bool}
 //   cliente -> {t:"ping", ts}  servidor -> {t:"pong", ts}
-//   servidor -> {t:"rooms", rooms:[{id,name,host,players,status}]}
-//     status: "waiting"|"full"|"playing"|"offline" (publicas apenas)
-//   servidor -> {t:"room", room:{id,code,visibility,name,status,
+//   servidor -> {t:"room", room:{id,visibility,name,status,
 //     you:{side,host}, players:[{name,host,connected},...]}}
+//     (interno, sem codigo; cliente nao mostra tela de sala)
 //   servidor -> {t:"room_error", code, message}
 //   servidor -> {t:"matched", side:0|1, opponent:"nome", roomId}
 //   servidor -> {t:"state", tick, ball:{x,y,vx,vy}, players:[{x,y,vx,vy,ack},...], score:[a,b]}
@@ -1861,10 +1860,10 @@ function normalizePlayer(p, auditIn) {
     ? [...new Set(v.filter(x => typeof x === 'string' && x && x !== p.id))]
     : [];
   p.friends = idList(p.friends);
-  p.blocked = idList(p.blocked);
+  delete p.blocked; // v3.24: bloquear removido, limpa legado
   // v2.66 amigos: pedidos recebidos + oponentes recentes
   p.friendRequests = idList(p.friendRequests)
-    .filter(id => !p.friends.includes(id) && !p.blocked.includes(id));
+    .filter(id => !p.friends.includes(id));
   p.recentOpponents = (Array.isArray(p.recentOpponents)
     ? p.recentOpponents : [])
     .filter(r => r && typeof r.id === 'string' && r.id && r.id !== p.id)
@@ -2267,7 +2266,7 @@ function createAccount(name, google) {
     cosmeticsOwned: ['ball_arena', 'celeb_confetes'],
     equippedCosmetics: Object.assign({}, COSMETIC_DEFAULTS),
     favorites: [],
-    friends: [], blocked: [],
+    friends: [],
     missions: freshMissions(dayKey(now)),
     daily: { lastDay: '', streak: 0 },
   });
@@ -2428,8 +2427,8 @@ function verifyIntegrity() {
         !Array.isArray(p.favorites) ||
         p.favorites.some(k => !validFavoriteKey(k)))
       issues.push(p.id + ': cosmetico/favorito invalido');
-    if (p.friends.includes(p.id) || p.blocked.includes(p.id))
-      issues.push(p.id + ': amigo/bloqueado de si mesmo');
+    if (p.friends.includes(p.id))
+      issues.push(p.id + ': amigo de si mesmo');
   }
   const subs = {};
   for (const p of Object.values(rankedDb.players)) if (p.googleSub) {
@@ -2764,9 +2763,6 @@ setInterval(() => {
     for (const other of entries) {
       if (other === entry || used.has(other.accountId)) continue;
       const opp = rankedDb.players[other.accountId];
-      // bloqueio impede pareamento nos dois sentidos
-      if (me.blocked.includes(other.accountId) ||
-          opp.blocked.includes(entry.accountId)) continue;
       // ABERTO: primeiro da fila pareia com o proximo disponivel,
       // independente de elo/pontos (ninguem preso na fila).
       best = other; break;
@@ -3186,8 +3182,6 @@ function publicProfileOf(target, me) {
       (target.friendRequests || []).includes(me.id)),
     requestedIn: !!(me &&
       (me.friendRequests || []).includes(target.id)),
-    blocked: !!(me && (me.blocked.includes(target.id) ||
-      target.blocked.includes(me.id))),
   };
 }
 // v2.66: visao publica de um jogador p/ listas de amigos
@@ -3214,17 +3208,12 @@ function friendsPayload(player) {
     .map(p => p.id));
   const suggested = (player.recentOpponents || [])
     .filter(r => !player.friends.includes(r.id) &&
-      !(player.friendRequests || []).includes(r.id) &&
-      !player.blocked.includes(r.id) &&
-      !(rankedDb.players[r.id] &&
-        rankedDb.players[r.id].blocked.includes(player.id)))
+      !(player.friendRequests || []).includes(r.id))
     .map(r => { const v = view(r.id);
       if (v) v.requested = pendingOut.has(r.id); return v; })
     .filter(Boolean);
   return { t: 'rank_friends', friends, requests, suggested,
-    pendingOut: [...pendingOut],
-    blocked: player.blocked.filter(id => rankedDb.players[id]),
-    blockedView: player.blocked.map(view).filter(Boolean) };
+    pendingOut: [...pendingOut] };
 }
 function sendFriends(client, player) {
   wsSend(client.socket, friendsPayload(player));
@@ -3767,10 +3756,6 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'self', 'Você não pode se adicionar.');
       if (player.friends.includes(target.id))
         return rankError(client, 'already', 'Esse jogador já é seu amigo.');
-      if (player.blocked.includes(target.id) ||
-          target.blocked.includes(player.id))
-        return rankError(client, 'blocked',
-          'Não foi possível adicionar esse jogador.');
       // v2.66: se ele ja te pediu, adicionar = aceitar (mutuo)
       if ((player.friendRequests || []).includes(target.id)) {
         player.friendRequests = player.friendRequests
@@ -3835,22 +3820,18 @@ function handleRankMessage(client, msg) {
       if (rankedDb.players[id]) pushFriends(rankedDb.players[id]);
       return sendFriends(client, player);
     }
-    case 'friend_invite': { // v2.66 convite p/ sala privada X1
+    case 'friend_invite': { // v3.24 convite interno, sem tela de sala
       const player = requirePlayer(client);
       if (!player) return;
       const target = rankedDb.players[String(msg.id || '')];
       if (!target)
         return rankError(client, 'not_found', 'Jogador não encontrado.');
       // v2.74: convite liberado p/ qualquer jogador online
-      // (botao Invite no perfil publico do ranking); bloqueio,
-      // offline e em-partida seguem barrando abaixo.
+      // (botao Invite no perfil publico do ranking); offline
+      // e em-partida seguem barrando abaixo.
       if (target.id === player.id)
         return rankError(client, 'self',
           'Você não pode se convidar.');
-      if (player.blocked.includes(target.id) ||
-          target.blocked.includes(player.id))
-        return rankError(client, 'blocked',
-          'Não foi possível convidar esse jogador.');
       const targetClient = [...clients].find(c =>
         c.accountId === target.id && !c.gone);
       if (!targetClient)
@@ -3859,48 +3840,17 @@ function handleRankMessage(client, msg) {
       if (targetClient.match)
         return rankError(client, 'in_match',
           target.name + ' já está em partida.');
-      // reaproveita sala privada esperando ou cria uma nova
-      if (!client.room) createRoom(client, 'private');
+      // reaproveita convite esperando ou cria um novo (interno)
+      if (!client.room) createRoom(client, 'invite');
       const room = client.room;
-      if (!room || room.visibility !== 'private' || room.match ||
+      if (!room || room.visibility !== 'invite' || room.match ||
           room.players[1])
         return rankError(client, 'room_busy',
-          'Saia da sala atual para convidar.');
+          'Você já está numa partida ou convite.');
       wsSend(targetClient.socket, { t: 'friend_invite',
         fromName: player.name, code: room.code });
       return wsSend(client.socket, { t: 'friend_invite_sent',
-        toName: target.name, code: room.code });
-    }
-    case 'rank_block': { // v2.04: sai dos amigos, barra pareamento
-      const player = requirePlayer(client);
-      if (!player) return;
-      const id = String(msg.id || '');
-      if (id === player.id)
-        return rankError(client, 'self', 'Você não pode se bloquear.');
-      if (!rankedDb.players[id])
-        return rankError(client, 'not_found', 'Jogador não encontrado.');
-      player.friends = player.friends.filter(f => f !== id);
-      player.friendRequests = (player.friendRequests || [])
-        .filter(f => f !== id); // v2.66
-      const blockedOther = rankedDb.players[id];
-      if (blockedOther) { // v2.66 mutuo + limpa pedido dele
-        blockedOther.friends = blockedOther.friends
-          .filter(f => f !== player.id);
-        blockedOther.friendRequests =
-          (blockedOther.friendRequests || [])
-            .filter(f => f !== player.id);
-        pushFriends(blockedOther);
-      }
-      if (!player.blocked.includes(id)) player.blocked.push(id);
-      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
-      return sendFriends(client, player);
-    }
-    case 'rank_unblock': { // v2.04 (idempotente)
-      const player = requirePlayer(client);
-      if (!player) return;
-      player.blocked = player.blocked.filter(id => id !== String(msg.id || ''));
-      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
-      return sendFriends(client, player);
+        toName: target.name });
     }
     case 'rank_delete_account': { // v2.04 exclusao definitiva
       const player = requirePlayer(client);
@@ -3921,7 +3871,6 @@ function handleRankMessage(client, msg) {
       if (player.googleSub) googleSubIndex.delete(player.googleSub);
       for (const other of Object.values(rankedDb.players)) {
         other.friends = other.friends.filter(f => f !== id);
-        other.blocked = other.blocked.filter(b => b !== id);
         other.friendRequests = (other.friendRequests || [])
           .filter(f => f !== id); // v2.66
         other.recentOpponents = (other.recentOpponents || [])
@@ -4051,7 +4000,7 @@ let roomsPayloadCache = null;
 function roomsPayload() {
   if (roomsPayloadCache) return roomsPayloadCache;
   const list = [...rooms.values()]
-    .filter(r => r.visibility === 'public' && !r.closed)
+    .filter(() => false) // v3.24: sem lista de salas
     .sort((a, b) => a.createdAt - b.createdAt)
     .map(publicRoomView);
   roomsPayloadCache = Buffer.from(JSON.stringify({ t: 'rooms', rooms: list }));
@@ -4079,7 +4028,7 @@ function sendRooms(client) { // v1.75: hello responde so a quem pediu
 }
 function roomView(room, client) {
   const side = room.players.indexOf(client);
-  return { id: room.id, code: room.code, visibility: room.visibility,
+  return { id: room.id, visibility: room.visibility,
            name: room.name, status: roomStatus(room),
            you: { side, host: side === 0 },
            players: room.players.map((p, i) => p
@@ -4095,12 +4044,12 @@ function roomError(client, code, message) {
 }
 function touch(room) { room.lastActivity = Date.now(); }
 function createRoom(client, visibility) {
-  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
+  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa partida ou convite.');
   if (rooms.size >= 200) return roomError(client, 'full', 'Servidor cheio agora. Tenta de novo em instantes.');
   const room = {
     id: 'r' + (++roomSeq) + Date.now().toString(36),
     code: genCode(),
-    visibility: visibility === 'private' ? 'private' : 'public',
+    visibility: 'invite', // v3.24: so convite interno
     name: 'Sala de ' + client.name,
     players: [client, null],
     match: null, closed: false,
@@ -4114,10 +4063,9 @@ function createRoom(client, visibility) {
   sendChatMatchHistory(client, room); // v2.29
 }
 function joinRoom(client, room, viaCode) {
-  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa sala. Saia dela primeiro.');
+  if (client.room) return roomError(client, 'already_in_room', 'Você já está numa partida ou convite.');
   if (!room || room.closed)
-    return roomError(client, 'not_found', viaCode
-      ? 'Código inválido: nenhuma sala com esse código.' : 'Essa sala não existe mais.');
+    return roomError(client, 'not_found', 'Esse convite não existe mais.');
   // reconexao: vaga segurada de quem caiu (mesmo nome) volta
   // p/ a sala — inclusive no meio da partida
   for (let i = 0; i < 2; i++) {
@@ -4164,11 +4112,11 @@ function joinRoom(client, room, viaCode) {
     }
   }
   if (room.visibility === 'ranked') // v2.02: ranqueada so pela fila
-    return roomError(client, 'not_found', 'Essa sala não existe mais.');
+    return roomError(client, 'not_found', 'Esse convite não existe mais.');
   if (room.match)
-    return roomError(client, 'playing', 'Essa sala já está em partida.');
+    return roomError(client, 'playing', 'Essa partida já começou.');
   if (room.players[0] && room.players[1])
-    return roomError(client, 'full', 'Essa sala já está cheia (2/2).');
+    return roomError(client, 'full', 'Essa partida já está cheia (2/2).');
   // vaga: lado 1 normalmente; se o anfitriao saiu e a sala ficou
   // com o convidado, quem entra vira o novo anfitriao (lado 0)
   const side = room.players[0] ? 1 : 0;
@@ -4179,10 +4127,9 @@ function joinRoom(client, room, viaCode) {
               room.players.filter(Boolean).length + '/2');
   chatMatchSystem(room, 'join', client, client); // v2.29
   sendChatMatchHistory(client, room);
-  // v3.21 salaPublica321 (Lucas): sala publica encheu = achou
-  // jogador -> entra DIRETO na partida/contagem, sem tela
-  // Sala Publica/codigo. Privada mantem codigo + iniciar manual.
-  if (room.visibility === 'public' && room.players[0] &&
+  // v3.24 semSalas324 (Lucas): convite aceito = entra DIRETO
+  // na partida/contagem, sem tela de sala nem codigo.
+  if (room.visibility === 'invite' && room.players[0] &&
       room.players[1] && !room.match &&
       !room.players[0].gone && !room.players[1].gone) {
     startRoomMatch(room);
@@ -4485,12 +4432,6 @@ function handleChatGlobal(client, msg) {
     Object.assign({ t: 'chat_global', online: lobbyOnlineCount() }, entry))));
   for (const c of clients) {
     if (c.gone || c.room) continue; // NUNCA p/ quem esta em sala/partida
-    // bloqueio (v2.04) vale tambem no chat: quem bloqueou o autor
-    // (ambos autenticados) nao recebe a mensagem dele.
-    if (c !== client && c.accountId && entry.fromId) {
-      const me = rankedDb.players[c.accountId];
-      if (me && me.blocked.includes(entry.fromId)) continue;
-    }
     wsSendFrame(c.socket, frame, false);
   }
 }
@@ -4750,7 +4691,7 @@ function termsPage() { // v2.04
     '<p>Use um nome de jogador respeitoso. São proibidos nomes ' +
     'ofensivos, assédio, ameaças, discurso de ódio, spam e ' +
     'qualquer tentativa de prejudicar outros jogadores ou o ' +
-    'servidor. Você pode bloquear jogadores e denunciar abusos ' +
+    'servidor. Você pode denunciar abusos ' +
     'dentro do jogo.</p>' +
     '<h2>5. Exclusão de conta</h2>' +
     '<p>Você pode excluir sua conta dentro do jogo ou pedindo ' +
@@ -4905,19 +4846,16 @@ server.on('upgrade', (req, socket) => {
             'O chat da partida é só para quem está na sala.');
         else sendChatMatchHistory(client, client.room);
         break;
-      case 'create_room':
-        removeFromQueue(client, false); // v2.02
-        createRoom(client, msg.visibility);
-        break;
+      case 'create_room': // v3.24: salas removidas
       case 'join_room':
-        removeFromQueue(client, false);
-        joinRoom(client, rooms.get(String(msg.roomId || '')), false);
+        roomError(client, 'rooms_removed',
+          'Salas foram removidas. Use a ranqueada ou convide um amigo.');
         break;
       case 'join_code': {
         const nowJ = Date.now();
         client.joinTries = client.joinTries.filter(t => nowJ - t < 60000);
         if (client.joinTries.length >= 12)
-          return roomError(client, 'rate', 'Muitas tentativas de código. Espera um pouco.');
+          return roomError(client, 'rate', 'Muitas tentativas. Espera um pouco.');
         client.joinTries.push(nowJ);
         const code = String(msg.code || '').trim().toUpperCase();
         let found = null;
@@ -4932,27 +4870,16 @@ server.on('upgrade', (req, socket) => {
       case 'forfeit_match': // v3.21 desistir321
         handleForfeit(client);
         break;
-      case 'close_room': {
-        const room = client.room;
-        if (!room) break;
-        if (room.players[0] !== client)
-          roomError(client, 'not_host', 'Só o anfitrião pode encerrar a sala.');
-        else destroyRoom(room, 'O anfitrião encerrou a sala.');
-        break;
-      }
       case 'start_match': {
         const room = client.room;
         if (!room) break;
         if (room.ranked) // v2.02: sem revanche ranqueada por convite
           roomError(client, 'ranked_no_rematch',
             'Partida ranqueada não tem revanche manual. Procure pela fila.');
-        else if (room.players[0] !== client &&
-                 room.visibility !== 'public') // v3.21 revanche publica direta
-          roomError(client, 'not_host', 'Só o anfitrião pode iniciar a partida.');
-        else if (room.match)
+        else if (room.match) // v3.24: revanche direta p/ os dois
           roomError(client, 'playing', 'A partida já começou.');
         else if (!room.players[1] || room.players[0].gone || room.players[1].gone)
-          roomError(client, 'waiting_player', 'Aguardando o segundo jogador entrar na sala.');
+          roomError(client, 'waiting_player', 'Aguardando o segundo jogador.');
         else startRoomMatch(room);
         break;
       }
@@ -5022,7 +4949,6 @@ server.on('upgrade', (req, socket) => {
       case 'rank_friend_add': case 'rank_friend_remove':
       case 'rank_friend_accept': case 'rank_friend_reject':
       case 'friend_invite': // v2.66
-      case 'rank_block': case 'rank_unblock':
       case 'rank_delete_account':
       case 'ranking_v250': // v2.50
       case 'club_create': case 'club_join': case 'club_leave':
