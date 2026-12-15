@@ -1,7 +1,7 @@
 'use strict';
 /* Servidor SEPARADO da recarga X1 ARENA TESTE: Pix PushinPay dentro do
    jogo. Não é o servidor principal e não toca no jogo oficial.
-   Pacotes: dia150 = 150 diamantes/R$7,50; dia300 = 300/R$15,00.
+   Pacotes: teste10 = TESTE 10/R$1,00; dia150 = 150/R$7,50; dia300 = 300/R$15,00.
    Segredos só por variável de ambiente (PUSHINPAY_TOKEN,
    PUSHINPAY_WEBHOOK_TOKEN); nunca no cliente nem no chat. */
 const http = require('http');

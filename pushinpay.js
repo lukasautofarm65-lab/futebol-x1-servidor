@@ -17,10 +17,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-/* Preços PushinPay (confirmar com Lucas): 150/R$7,50 e 300/R$15,00.
+/* Pacotes PushinPay: TESTE 10/R$1,00, 150/R$7,50 e 300/R$15,00.
    Preços definidos para a PushinPay;
    a taxa fixa por venda pesa mais no pacote menor. */
 const PUSHIN_PACKAGES = Object.freeze({
+  teste10: Object.freeze({ id: 'teste10', diamonds: 10, priceCents: 100,
+    test: true, name: 'TESTE 10 Diamantes' }),
   dia150: Object.freeze({ id: 'dia150', diamonds: 150, priceCents: 750 }),
   dia300: Object.freeze({ id: 'dia300', diamonds: 300, priceCents: 1500 })
 });
@@ -155,7 +157,7 @@ async function createPushinCharge(store, body, cfg, client) {
   try {
     result = await client.createCashIn({
       value: pkg.priceCents,
-      description: 'X1 ARENA - ' + pkg.diamonds + ' diamantes cosmeticos',
+      description: 'X1 ARENA - ' + (pkg.test ? 'TESTE ' : '') + pkg.diamonds + ' diamantes cosmeticos',
       webhook_url: cfg.webhookUrl
     });
   } catch (_) {

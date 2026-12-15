@@ -70,6 +70,23 @@ async function main() {
   ok(r.status === 201 && r.body.priceCents === 750 && r.body.diamonds === 150,
     'dia150 cria cobrança R$7,50/150 diamantes');
 
+  const headers = { 'x-pushinpay-token': 'segredo-webhook-teste' };
+  /* teste10 = 100 centavos, marcado teste, webhook credita 10 uma vez */
+  r = await pushin.createPushinCharge(store,
+    { playerId: 'teste1real', packageId: 'teste10' }, cfg, client);
+  ok(r.status === 201 && r.body.priceCents === 100 && r.body.diamonds === 10,
+    'teste10 cria cobrança R$1,00/10 diamantes');
+  ok(JSON.parse(calls[calls.length - 1].opts.body).description.includes('TESTE'),
+    'descrição da cobrança marca TESTE');
+  let w = pushin.processPushinWebhook(store,
+    { id: 'tx-mock-100', value: 100, status: 'paid' }, headers, cfg);
+  ok(w.status === 200 && w.body.credited === true && w.body.balance === 10,
+    'webhook teste10 credita 10 diamantes');
+  w = pushin.processPushinWebhook(store,
+    { id: 'tx-mock-100', value: 100, status: 'paid' }, headers, cfg);
+  ok(w.body.duplicate === true && pushin.pushinBalanceFor(store, 'teste1real') === 10,
+    'webhook teste10 reentregue não credita duas vezes');
+
   /* pacote inválido / sem token */
   r = await pushin.createPushinCharge(store,
     { playerId: 'x', packageId: 'dia999' }, cfg, client);
@@ -81,8 +98,7 @@ async function main() {
     'sem token retorna 503 com variáveis faltantes (sem gerar cobrança)');
 
   /* webhook: token errado, valor divergente, crédito único */
-  const headers = { 'x-pushinpay-token': 'segredo-webhook-teste' };
-  let w = pushin.processPushinWebhook(store,
+  w = pushin.processPushinWebhook(store,
     { id: 'tx-mock-1500', value: 1500, status: 'paid' },
     { 'x-pushinpay-token': 'errado' }, cfg);
   ok(w.status === 401 && pushin.pushinBalanceFor(store, 'lucas') === 0,
@@ -138,7 +154,7 @@ async function main() {
     let res = await fetch(base + '/health');
     let data = await res.json();
     ok(data.pushinpay.configured === true &&
-       data.pushinpay.packages.length === 2 &&
+       data.pushinpay.packages.length === 3 &&
        !JSON.stringify(data).includes('token-de-teste'),
       'health mostra PushinPay configurado sem vazar segredo');
     res = await fetch(base + '/pushinpay/charges', { method: 'POST',

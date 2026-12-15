@@ -3,7 +3,7 @@
 Servidor separado da recarga de diamantes cosméticos do APK TESTE.
 Não é o servidor principal e não toca no jogo oficial.
 
-- Pacotes: `dia150` = 150 diamantes / R$ 7,50; `dia300` = 300 / R$ 15,00
+- Pacotes: `teste10` = TESTE 10 diamantes / R$ 1,00; `dia150` = 150 / R$ 7,50; `dia300` = 300 / R$ 15,00
   (confirmar preços com Lucas).
 - Rotas: `GET /health`; `POST /pushinpay/charges`
   {playerId, packageId, callbackToken?} → Pix copia-e-cola + QR base64;
