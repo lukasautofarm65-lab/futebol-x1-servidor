@@ -2560,7 +2560,9 @@ function queueEstimateMs() {
   return Math.round(sum / recentQueueWaits.length);
 }
 function queueRangeForWait(waitSec) {
-  return Math.min(1200, 120 + 90 * Math.floor(waitSec / 10));
+  return null; // v2.73: matchmaking ranqueado TOTALMENTE ABERTO
+  // (ordem do Lucas): qualquer elo/pontuacao pareia com qualquer
+  // um, sem faixa. Pontos +30/-30 mantidos.
 }
 function sendQueueState(client, state, message, entry) {
   const now = Date.now();
@@ -2644,21 +2646,16 @@ setInterval(() => {
   for (const entry of entries) {
     if (used.has(entry.accountId)) continue;
     const me = rankedDb.players[entry.accountId];
-    const waitMe = (now - entry.joinedAt) / 1000;
-    let best = null, bestDiff = Infinity;
+    let best = null;
     for (const other of entries) {
       if (other === entry || used.has(other.accountId)) continue;
       const opp = rankedDb.players[other.accountId];
-      // v2.04: bloqueio impede pareamento nos dois sentidos
+      // bloqueio impede pareamento nos dois sentidos
       if (me.blocked.includes(other.accountId) ||
           opp.blocked.includes(entry.accountId)) continue;
-      const diff = Math.abs(me.points - opp.points);
-      const waitOther = (now - other.joinedAt) / 1000;
-      const range = Math.max(queueRangeForWait(waitMe),
-                             queueRangeForWait(waitOther));
-      // faixa expande com a espera; apos 90s, qualquer adversario
-      if (diff > range && waitMe < 90 && waitOther < 90) continue;
-      if (diff < bestDiff) { bestDiff = diff; best = other; }
+      // ABERTO: primeiro da fila pareia com o proximo disponivel,
+      // independente de elo/pontos (ninguem preso na fila).
+      best = other; break;
     }
     if (best) {
       used.add(entry.accountId); used.add(best.accountId);
