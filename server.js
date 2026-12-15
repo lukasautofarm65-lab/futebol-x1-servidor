@@ -3409,7 +3409,7 @@ function handleRankMessage(client, msg) {
       return sendWallet(client, player,
         { coins: def.reward.coins, diamonds: def.reward.diamonds });
     }
-    case 'rank_buy_skin': { // v2.04 (compra ja equipa) + v2.11 loja
+    case 'rank_buy_skin': { // v3.15 compra NAO equipa (inventario)
       const player = requirePlayer(client);
       if (!player) return;
       const skin = String(msg.skin || '');
@@ -3428,7 +3428,7 @@ function handleRankMessage(client, msg) {
       if (player.skinsOwned.includes(skin))
         return rankError(client, 'skin_owned', 'Você já tem essa skin.');
       if (cost.free) { player.skinsOwned.push(skin);
-        player.equippedSkin = skin; scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
+        scheduleSaveRankedDb(); // v3.15 sem equipar automatico
         return sendWallet(client, player, null, { skin }); }
       if (cost.seasonal && !seasonalAvailable())
         return rankError(client, 'skin_seasonal_expired',
@@ -3442,8 +3442,7 @@ function handleRankMessage(client, msg) {
             ? 'Diamantes insuficientes para essa skin.'
             : 'Moedas insuficientes para essa skin.');
       player[priced.currency] -= priced.price;
-      player.skinsOwned.push(skin);
-      player.equippedSkin = skin;
+      player.skinsOwned.push(skin); // v3.15 sem equipar automatico
       // v2.11 cashback da 1a compra do dia (SP), 1x/dia, em coins
       const today = dayKey();
       let cashback = 0, firstPurchaseBonus = false;
@@ -3550,7 +3549,7 @@ function handleRankMessage(client, msg) {
       scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player);
     }
-    case 'rank_buy_item': { // v2.12 cosmetico generico (compra ja equipa)
+    case 'rank_buy_item': { // v3.15 compra NAO equipa (inventario)
       const player = requirePlayer(client);
       if (!player) return;
       normalizeCosmetics(player);
@@ -3560,7 +3559,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'item_unknown', 'Item desconhecido.');
       if (player.cosmeticsOwned.includes(item)) {
         // idempotente: repetir a compra nao debita de novo
-        player.equippedCosmetics[cat.type] = item;
+        // v3.15: e tambem nao equipa
         scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
         return sendWallet(client, player, null, {
           item, duplicate: true, pricePaid: 0,
@@ -3571,8 +3570,7 @@ function handleRankMessage(client, msg) {
           return rankError(client, 'item_master_only',
             'Banner exclusivo de quem alcança Mestre (2.020 pts).');
         if (!player.cosmeticsOwned.includes(item))
-          player.cosmeticsOwned.push(item);
-        player.equippedCosmetics[cat.type] = item;
+          player.cosmeticsOwned.push(item); // v3.15 sem equipar
         scheduleSaveRankedDb();
         return sendWallet(client, player, null, { item });
       }
@@ -3586,8 +3584,7 @@ function handleRankMessage(client, msg) {
             ? 'Diamantes insuficientes para esse item.'
             : 'Moedas insuficientes para esse item.');
       player[priced.currency] -= priced.price;
-      player.cosmeticsOwned.push(item);
-      player.equippedCosmetics[cat.type] = item;
+      player.cosmeticsOwned.push(item); // v3.15 sem equipar
       const today = dayKey();
       let cashback = 0, firstPurchaseBonus = false;
       if (player.shopState.lastFirstPurchaseDay !== today) {
