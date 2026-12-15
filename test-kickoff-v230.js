@@ -10,7 +10,9 @@ ok(KO_COUNTDOWN_MS===3000,'KO_COUNTDOWN_MS=3000');
 let m=mk();m.timeLeft=100;const ko=m.koSide,opp=1-ko;
 ok(m.koActive&&m.koLeftMs()>2900&&m.koLeftMs()<=3000,'inicio: contagem ~3s leftMs='+m.koLeftMs());
 m.players[opp].x=530;m.players[opp].y=290;m.step(1/60);
-ok(Math.abs(m.players[opp].x-530)>=36||Math.hypot(m.players[opp].x-530,m.players[opp].y-290)>=84-0.1,'adversario fora do circulo/meio-campo');
+// v3.17 congelado317: regra nova do Lucas substitui a barreira —
+// os dois CONGELADOS no lugar durante a contagem (sem empurrao).
+ok(m.players[opp].x===530&&m.players[opp].y===290&&m.players[opp].vx===0,'adversario congelado no lugar (v3.17)');
 ok(m.timeLeft===100,'relogio pausado durante contagem');
 // toque/chute de quem sai NAO derruba antes dos 3s
 m.players[ko].x=530;m.players[ko].y=290;m.ball={x:530,y:290,vx:0,vy:0};

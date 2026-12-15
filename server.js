@@ -332,9 +332,9 @@ class Match {
     this._lastRejectSnap = 0; // v2.27: snapshot corretivo do kick_reject coalescido
     this.dead = false;
     // v2.30 SAIDA DE BOLA online: sorteio inicial, barreira de
-    // EXATAMENTE 3s (contagem 3,2,1,VAI nos clientes) p/ o
-    // adversario; libera antes no 1o toque/chute de quem sai e
-    // SEMPRE aos 3s (timeout no step, nunca infinita).
+    // EXATAMENTE 3s (contagem 3,2,1,VAI nos clientes).
+    // v3.17 congelado317 (Lucas): os DOIS congelados durante a
+    // contagem (sem mexer/chutar), libera so no VAI (timeout).
     this.koSide = crypto.randomInt(2);
     this.koActive = true;
     this.koUntil = Date.now() + KO_COUNTDOWN_MS;
@@ -616,6 +616,21 @@ class Match {
       if (p.kickCd > 0) p.kickCd -= dt;
       if (p.passCd > 0) p.passCd -= dt;
     }
+    // v3.17 congelado317: contagem 3-2-1 = os dois parados no
+    // servidor (autoridade); input/chute ignorados e apertos
+    // resolvidos p/ nao disparar herdado no VAI. Fisica apos o
+    // VAI identica (releaseKickoff no timeout do step).
+    if (!celebrating && this.koActive && nowMs < this.koUntil) {
+      for (const p of this.players) {
+        p.vx = 0; p.vy = 0; p.kickArmed = false;
+        p.pendingKickClaim = null; p.pendingPassClaim = null;
+        p.kickResolved = p.kickPresses;
+        p.passResolved = p.passPresses;
+      }
+      this.ball.vx = 0; this.ball.vy = 0; this.ball.wind = false;
+      this._inPhysics = false;
+      return;
+    }
     if (!celebrating) {
       for (let side = 0; side < 2; side++)
         this.recordActionHistory(side,
@@ -859,6 +874,11 @@ class Match {
       if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
       else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
       return reject('goal'); }
+    if (this.koActive && Date.now() < this.koUntil) {
+      // v3.17 congelado317: sem chute/passe na contagem
+      if (msg.power === 350) p.passResolved = Math.max(p.passResolved, msg.id | 0);
+      else p.kickResolved = Math.max(p.kickResolved, msg.id | 0);
+      return reject('kickoff'); }
     const isPass = msg.power === 350;
     if (!isPass && msg.power !== 640) return reject('power');
     const id = msg.id | 0;
