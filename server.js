@@ -1823,6 +1823,45 @@ function ensureMissionDay(player, at) {
     player.missions = freshMissions(today);
   return player.missions;
 }
+// anuncios420 (Lucas): AdMob rewarded +10 ouros/anuncio,
+// limite 10/dia (America/Sao_Paulo, dayKey), idempotente por
+// reqId e cooldown de 10s entre creditos. O cliente so pede
+// depois do callback 'rewarded' do SDK; quem credita e o
+// servidor. (SSV do AdMob fica como endurecimento futuro.)
+const ADS_REWARD_COINS420 = 10;
+const ADS_DAILY_LIMIT420 = 10;
+const ADS_COOLDOWN_MS420 = 10000;
+function ensureAdsDay420(player, at) {
+  const today = dayKey(at);
+  if (!player.adsReward420 || typeof player.adsReward420 !== 'object' ||
+      player.adsReward420.day !== today)
+    player.adsReward420 = { day: today, count: 0, lastAt: 0, reqs: {} };
+  if (!player.adsReward420.reqs ||
+      typeof player.adsReward420.reqs !== 'object')
+    player.adsReward420.reqs = {};
+  return player.adsReward420;
+}
+function adsRewardView420(player) {
+  const a = ensureAdsDay420(player);
+  return { day: a.day, count: a.count, limit: ADS_DAILY_LIMIT420,
+    rewardCoins: ADS_REWARD_COINS420,
+    remaining: Math.max(0, ADS_DAILY_LIMIT420 - a.count) };
+}
+// Retorna {status:'claimed'|'already'|'limit'|'cooldown', coins}
+function claimAdsReward420(player, reqId, at) {
+  const now = at == null ? Date.now() : at;
+  const a = ensureAdsDay420(player, now);
+  const rid = String(reqId || '').slice(0, 64);
+  if (rid && a.reqs[rid]) return { status: 'already', coins: 0 };
+  if (a.count >= ADS_DAILY_LIMIT420)
+    return { status: 'limit', coins: 0 };
+  if (a.lastAt && now - a.lastAt < ADS_COOLDOWN_MS420)
+    return { status: 'cooldown', coins: 0 };
+  a.count += 1; a.lastAt = now;
+  if (rid) a.reqs[rid] = now;
+  player.coins = (player.coins || 0) + ADS_REWARD_COINS420;
+  return { status: 'claimed', coins: ADS_REWARD_COINS420 };
+}
 function missionsView(player) {
   const m = ensureMissionDay(player);
   return { day: m.day, play: m.play, win: m.win, goals: m.goals,
@@ -1998,6 +2037,19 @@ function normalizePlayer(p, auditIn) {
   p.instagramEvent400 = {
     claimedAt: Number.isFinite(ig.claimedAt) && ig.claimedAt > 0
       ? Math.floor(ig.claimedAt) : 0 };
+  // anuncios420: rewarded AdMob +10 ouros, limite diario
+  const ad = (p.adsReward420 && typeof p.adsReward420 === 'object')
+    ? p.adsReward420 : {};
+  const adReqs = {};
+  if (ad.reqs && typeof ad.reqs === 'object')
+    for (const [rid, at] of Object.entries(ad.reqs).slice(-50))
+      if (Number.isFinite(at)) adReqs[String(rid).slice(0, 64)] = at;
+  p.adsReward420 = {
+    day: typeof ad.day === 'string' ? ad.day : '',
+    count: Math.min(ADS_DAILY_LIMIT420, nonNegInt(ad.count, 0)),
+    lastAt: Number.isFinite(ad.lastAt) && ad.lastAt > 0
+      ? Math.floor(ad.lastAt) : 0,
+    reqs: adReqs };
   return p;
 }
 
@@ -2388,6 +2440,7 @@ function createAccount(name, google) {
     friends: [],
     missions: freshMissions(dayKey(now)),
     instagramEvent400: { claimedAt: 0 }, // v4.00
+    adsReward420: { day: '', count: 0, lastAt: 0, reqs: {} }, // v4.20
   });
   rankedDb.players[id] = player;
   if (player.googleSub) googleSubIndex.set(player.googleSub, id);
@@ -2494,6 +2547,7 @@ function profileOf(player) {
     masterEmojiTrial: MASTER_EMOJI_TRIAL386, // v3.86 teste p/ todos
     instagramEventClaimed: !!(player.instagramEvent400 &&
       player.instagramEvent400.claimedAt), // v4.00 1x por conta
+    adsReward: adsRewardView420(player), // v4.20 rewarded +10
     nameChangesLeft: Math.max(0, 1 - (player.nameChangesUsed || 0)), // v3.08
     friendCode: player.id,
     online: onlineCount(),
@@ -3635,6 +3689,15 @@ function handleRankMessage(client, msg) {
       scheduleSaveRankedDb();
       return sendWallet(client, player, { diamonds: 30 },
         { instagramEvent400: 'claimed' });
+    }
+    case 'rank_ads_reward_claim420': { // v4.20 AdMob +10 ouros
+      const player = requirePlayer(client);
+      if (!player) return;
+      const r = claimAdsReward420(player, msg.reqId);
+      if (r.status === 'claimed') scheduleSaveRankedDb();
+      return sendWallet(client, player,
+        r.coins ? { coins: r.coins } : null,
+        { adsReward420: r.status });
     }
     case 'rank_mission_claim': { // v2.04
       const player = requirePlayer(client);
@@ -5304,6 +5367,7 @@ server.on('upgrade', (req, socket) => {
       case 'rank_google_poll': case 'rank_logout': // v2.02/v3.45
       case 'rank_wallet': case 'rank_daily_claim': // v2.04
       case 'rank_instagram_claim400': // v4.00 +30 diamantes 1x
+      case 'rank_ads_reward_claim420': // v4.20 AdMob +10 ouros
       case 'rank_mission_claim': case 'rank_buy_skin':
       case 'rank_gift_skin': // v2.11
       case 'rank_equip_skin': case 'rank_buy_item': // v2.12
@@ -5392,6 +5456,8 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   canEquipSkin378, migrateLegacySkins, DEFAULT_SKINS406,
   isDefaultSkin406, randomDefaultSkin406,
   ensureDefaultSkin406, matchSkins406, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
+  ADS_REWARD_COINS420, ADS_DAILY_LIMIT420, ADS_COOLDOWN_MS420,
+  ensureAdsDay420, adsRewardView420, claimAdsReward420,
   freshMissions, missionsView, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
