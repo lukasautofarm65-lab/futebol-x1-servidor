@@ -4777,7 +4777,7 @@ function privacyPage() {
     'Mudanças relevantes de finalidade serão comunicadas no jogo ' +
     'ou nesta página antes de valerem.</p></section>');
 }
-function termsPage() { // v3.51 termos completos
+function termsPage() { // v3.51 termos completos + termos detalhados v3.54
   const li = t => '<li>' + t + '</li>';
   return buildPublicPage('Termos de Uso',
     '<section class="card"><h1>Termos de Uso — X1 ARENA</h1>' +
@@ -4839,6 +4839,26 @@ function termsPage() { // v3.51 termos completos
     'Progresso e itens dependem do servidor e podem ser afetados ' +
     'por falhas técnicas, migrações ou encerramento de serviços ' +
     'de terceiros, apesar dos esforços razoáveis de preservação.</p>' +
+
+    '<h2>7.1 Como funciona a compra e a entrega</h2><ul>' +
+    li('<b>Preço claro antes de pagar:</b> pacote, quantidade de diamantes e preço final aparecem antes da confirmação. Nenhuma cobrança é feita sem você confirmar no meio de pagamento oficial.') +
+    li('<b>Entrega imediata é o compromisso:</b> confirmado o pagamento pelo meio oficial, os diamantes são creditados na conta Google usada no jogo imediatamente. Se houver atraso por instabilidade do meio de pagamento, da hospedagem ou da internet, o crédito é feito assim que a confirmação chegar; se não for entregue, o suporte entrega ou reembolsa o valor pago por aquele pacote.') +
+    li('<b>Conta certa:</b> confira o e-mail Google logado antes de comprar. Diamantes entregues na conta escolhida não são transferidos para outra conta, porque itens virtuais são pessoais e intransferíveis.') +
+    li('<b>Comprovante:</b> guarde o comprovante do pagamento. Em caso de problema, ele é a prova para o suporte localizar a compra, entregar os diamantes ou reembolsar quando cabível.') +
+    li('<b>Estorno e contestação:</b> se um pagamento for estornado, contestado ou cancelado pelo meio de pagamento, os diamantes e itens comprados com ele podem ser removidos da conta, inclusive saldo já usado pode gerar saldo negativo ou suspensão até a regularização, respeitada a legislação aplicável.') +
+    li('<b>Canais oficiais apenas:</b> compras só valem pelos canais indicados dentro do jogo (por exemplo Pix oficial na versão do site ou pagamento da loja de aplicativos na versão da loja). Pagamento a terceiros, perfis falsos ou promessas de diamantes baratos fora do jogo não são reconhecidos e podem ser golpe.') +
+    '</ul><h2>7.2 Hospedagem e serviços de terceiros</h2><ul>' +
+    li('O jogo online depende de serviços de terceiros: hospedagem do servidor, login Google, meio de pagamento, loja de aplicativos, internet do jogador e do adversário. Esses serviços podem falhar, mudar preços, encerrar planos, exigir novas regras ou ficar fora do ar sem aviso.') +
+    li('Se a hospedagem acabar, for suspensa ou ficar inviável financeiramente, o modo online, ranking, chat, clubes, amigos e a loja podem parar até uma nova hospedagem ser contratada — ou definitivamente, conforme a seção 9.') +
+    li('Faremos esforços razoáveis para manter o servidor no ar, fazer cópias de segurança (backup) e migrar de hospedagem quando necessário, mas não garantimos funcionamento ininterrupto, perda zero de dados em falhas graves de terceiros, nem prazo de retorno em caso de queda.') +
+    li('Atraso (lag), desconexão e diferença de desempenho podem ocorrer por causa da internet, do aparelho ou da distância dos jogadores. Resultado de partida interrompida por queda de conexão segue as regras do servidor.') +
+    '</ul><h2>8.1 Riscos que você aceita ao jogar</h2><ul>' +
+    li('<b>Jogo independente feito com auxílio de IA:</b> o X1 ARENA não é de uma grande empresa. Ele pode ter erros (bugs), mudanças frequentes, limitação de recursos e depende de uma pessoa e de serviços contratados. Ao jogar e ao comprar itens, você sabe disso.') +
+    li('<b>Progresso não é bem patrimonial:</b> patente, pontos, ranking, moedas, diamantes e itens são registros virtuais de uso no jogo. Eles não são investimento, não rendem dinheiro e podem perder o uso se o jogo encerrar.') +
+    li('<b>Gasto voluntário e consciente:</b> compre apenas se quiser e puder. Diamante entregue e usado no jogo cumpre a finalidade da compra; o encerramento futuro do jogo não transforma item já entregue e utilizado em valor a devolver, ressalvados os direitos legais irrenunciáveis da seção 11.1.') +
+    li('<b>Responsabilidade do jogador:</b> proteger sua conta Google, não compartilhar senha/códigos, usar aparelho e internet adequados, respeitar outros jogadores e responder pelos atos feitos na sua conta.') +
+    li('<b>Responsabilidade do desenvolvedor:</b> manter o jogo com esforços razoáveis, entregar diamantes comprados ou reembolsar pacote não entregue, corrigir erros graves quando possível, proteger os dados conforme a Política de Privacidade e atender o suporte.') +
+    '</ul>' +
     '<h2>9. Encerramento do jogo ou de recursos</h2>' +
     '<p style="font-size:.85em;line-height:1.55">O X1 ARENA foi ' +
     'criado com auxílio de inteligência artificial e é oferecido ' +
@@ -4858,6 +4878,26 @@ function termsPage() { // v3.51 termos completos
     'incluindo, quando aplicável, o tratamento de valores pagos ' +
     'por conteúdo não entregue. Ao jogar, você reconhece e ' +
     'aceita essa possibilidade.</p>' +
+
+    '<p style="font-size:.85em;line-height:1.55"><b>Explicando sem ' +
+    'letra miúda escondida:</b> nenhum jogo online é para sempre. ' +
+    'O encerramento pode acontecer, por exemplo, se a hospedagem ' +
+    'ficar cara ou acabar, se o meio de pagamento ou o login ' +
+    'deixarem de aceitar o jogo, se houver ordem legal, ataque, ' +
+    'falha grave, falta de jogadores ou decisão do desenvolvedor. ' +
+    'Quando for possível, tentaremos avisar dentro do jogo ou ' +
+    'pelos canais oficiais antes de encerrar, mas em emergência ' +
+    'técnica ou legal o encerramento pode ser imediato. Com o fim ' +
+    'do servidor, contas, patentes, rankings, moedas, diamantes ' +
+    'não utilizados e itens podem deixar de existir, sem ' +
+    'conversão em dinheiro. O que foi comprado, entregue e usado ' +
+    'enquanto o jogo funcionou já cumpriu sua finalidade. Se, no ' +
+    'encerramento, existir pagamento confirmado de pacote ainda ' +
+    'não entregue, vale o compromisso da seção 7.1: entrega se ' +
+    'ainda for possível ou reembolso do valor daquele pacote, ' +
+    'conforme a legislação brasileira. Guarde comprovantes e não ' +
+    'acumule saldo pensando em saque futuro: diamante não é ' +
+    'dinheiro guardado.</p>' +
     '<h2>10. Propriedade intelectual</h2>' +
     '<p>O nome X1 ARENA, a identidade visual, artes, sons, código ' +
     'e demais conteúdos do jogo pertencem aos seus respectivos ' +
@@ -4871,6 +4911,13 @@ function termsPage() { // v3.51 termos completos
     'ou ausência de erros. Nada nestes termos exclui ou limita ' +
     'responsabilidades que a legislação brasileira não permite ' +
     'excluir ou limitar.</p>' +
+
+    '<h2>11.1 Direitos que estes termos não retiram</h2><ul>' +
+    li('Estes termos não retiram direitos garantidos pela legislação brasileira que não podem ser afastados por contrato, incluindo direitos do consumidor, proteção de dados pessoais (LGPD) e reparação por dano causado por falha comprovada do serviço, quando a lei assim determinar.') +
+    li('Se alguma regra destes termos for considerada inválida por autoridade competente, as demais continuam valendo.') +
+    li('Reembolso, arrependimento e contestação seguem a lei e as regras do meio de pagamento usado. Itens virtuais já entregues e consumidos podem ter tratamento diferente de produto não entregue; cada pedido é analisado com o comprovante.') +
+    li('Menores de idade só devem comprar com autorização do responsável. Compra feita por menor sem autorização pode ser analisada pelo suporte com o responsável e o meio de pagamento.') +
+    '</ul>' +
     '<h2>12. Privacidade, exclusão e suporte</h2>' +
     '<p>O tratamento dos seus dados está descrito na ' +
     '<a href="/privacidade">Política de Privacidade</a>. Pedidos ' +
