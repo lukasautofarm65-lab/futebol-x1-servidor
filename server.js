@@ -1335,6 +1335,15 @@ const SKIN_CATALOG = {
   time_barcelona: { diamonds: 950 }, // Barcelona MITICA
   mestre: { master: true }, // exclusiva 2020 pts
 };
+// v3.78 masterTrial378 (Lucas): skin Mestre liberada p/ qualquer
+// um EQUIPAR/TESTAR temporariamente, sem compra e sem posse
+// permanente (skinsOwned nao muda). Reverter = false aqui e no
+// cliente; quem nao tem 2020+ volta a nao poder equipar.
+const MASTER_SKIN_TRIAL378 = true;
+function canEquipSkin378(player, skin) {
+  return player.skinsOwned.includes(skin) ||
+    (MASTER_SKIN_TRIAL378 && skin === 'mestre');
+}
 
 const LEGACY_SKIN_PRICES = {
   // v3.08 skins antigas removidas (reembolso na migracao)
@@ -1429,7 +1438,7 @@ function migrateLegacySkins(player, auditIn) {
   if ((player.points || 0) >= 2020 &&
       !player.skinsOwned.includes('mestre'))
     player.skinsOwned.push('mestre');
-  if (!player.skinsOwned.includes(player.equippedSkin))
+  if (!canEquipSkin378(player, player.equippedSkin))
     player.equippedSkin = STARTER_SKIN;
   if (removed.length) {
     player.coins = (player.coins || 0) + refundCoins;
@@ -2381,6 +2390,7 @@ function profileOf(player) {
     equippedCosmetics: Object.assign({}, player.equippedCosmetics),
     favorites: (player.favorites || []).slice(),
     masterSkinUnlocked: player.skinsOwned.includes('mestre'),
+    masterSkinTrial: MASTER_SKIN_TRIAL378, // v3.78 teste p/ todos
     nameChangesLeft: Math.max(0, 1 - (player.nameChangesUsed || 0)), // v3.08
     friendCode: player.id,
     online: onlineCount(),
@@ -2424,7 +2434,7 @@ function verifyIntegrity() {
     if (!Number.isInteger(p.coins) || p.coins < 0 ||
         !Number.isInteger(p.diamonds) || p.diamonds < 0)
       issues.push(p.id + ': saldo invalido ' + p.coins + '/' + p.diamonds);
-    if (!p.skinsOwned.includes(p.equippedSkin) ||
+    if (!canEquipSkin378(p, p.equippedSkin) ||
         p.skinsOwned.some(s => !SKIN_CATALOG[s]))
       issues.push(p.id + ': skin equipada/possuida invalida');
     if (!Array.isArray(p.cosmeticsOwned) ||
@@ -3664,7 +3674,7 @@ function handleRankMessage(client, msg) {
       const skin = String(msg.skin || '');
       if (!SKIN_CATALOG[skin])
         return rankError(client, 'skin_unknown', 'Skin desconhecida.');
-      if (!player.skinsOwned.includes(skin))
+      if (!canEquipSkin378(player, skin))
         return rankError(client, 'skin_not_owned',
           'Você ainda não tem essa skin.');
       player.equippedSkin = skin;
@@ -4224,7 +4234,7 @@ function loadoutOf(client) {
     COSMETIC_CATALOG[id].type === type) ? id : null;
   return {
     skin: (pl.equippedSkin && SKIN_CATALOG[pl.equippedSkin] &&
-      pl.skinsOwned.includes(pl.equippedSkin)) ? pl.equippedSkin : null,
+      canEquipSkin378(pl, pl.equippedSkin)) ? pl.equippedSkin : null,
     ball: valid('ball', eq.ball), trail: valid('trail', eq.trail),
     emoji: valid('emoji', eq.emoji),
     portal: valid('portal', eq.portal) }; // v3.32 portal332
@@ -5252,6 +5262,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   COSMETIC_CATALOG, COSMETIC_TYPES, COSMETIC_DEFAULTS,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
+  MASTER_SKIN_TRIAL378, canEquipSkin378, // v3.78 (teste)
   WALLET_FLOOR, applyWalletFloor,
   // v2.50 ranking/clubes (teste)
   CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
