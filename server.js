@@ -1477,7 +1477,7 @@ const COSMETIC_CATALOG = {
   emoji_feliz: { type: 'emoji', coins: 300 },
   emoji_raivoso: { type: 'emoji', coins: 300 },
   emoji_surpreso: { type: 'emoji', coins: 300 },
-  emoji_rindo: { type: 'emoji', coins: 900 },
+  emoji_rindo: { type: 'emoji', diamonds: 140 }, // v3.70 MITICA (Lucas)
   emoji_troll: { type: 'emoji', diamonds: 90 },
   emoji_chorando: { type: 'emoji', coins: 900 },
   emoji_confuso: { type: 'emoji', coins: 900 },
