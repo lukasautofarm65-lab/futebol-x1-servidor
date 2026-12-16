@@ -2906,9 +2906,10 @@ function resolveGoogleAccount(google, linkPlayer) {
 const googleStates = new Map();     // state -> {expiresAt, linkAccountId, redirectUri}
 const googleLinkCodes = new Map();  // hash -> {accountId, expiresAt}
 const googleLoginCodes = new Map(); // hash -> {accountId, expiresAt}
+const googlePolls = new Map(); // v3.45 hash -> {accountId,error,expiresAt,linkAccountId}
 function pruneGoogleMaps() {
   const now = Date.now();
-  for (const map of [googleStates, googleLinkCodes, googleLoginCodes])
+  for (const map of [googleStates, googleLinkCodes, googleLoginCodes, googlePolls])
     for (const [k, v] of map) if (v.expiresAt < now) map.delete(k);
 }
 function newShortCode(len) {
@@ -2954,7 +2955,16 @@ function handleGoogleStart(req, res, url) {
       '<p>O login com Google ainda não foi configurado neste servidor.</p>' +
       '<p>Volte ao jogo e entre com sua conta normalmente.</p>');
   pruneGoogleMaps();
-  let linkAccountId = null;
+  let linkAccountId = null, pollHash = null;
+  const poll = url.searchParams.get('poll');
+  if (poll) {
+    pollHash = sha256Hex(poll);
+    const pe = googlePolls.get(pollHash);
+    if (!pe || pe.expiresAt < Date.now() || pe.accountId || pe.error)
+      return googlePage(res, 400, 'Login Google',
+        '<p>Este login expirou. Volte ao X1 ARENA e toque de novo.</p>');
+    linkAccountId = pe.linkAccountId || null;
+  }
   const link = url.searchParams.get('link');
   if (link) {
     const entry = googleLinkCodes.get(sha256Hex(link));
@@ -2968,7 +2978,7 @@ function handleGoogleStart(req, res, url) {
   const state = crypto.randomBytes(24).toString('base64url');
   const redirectUri = serverOrigin(req) + '/auth/google/callback';
   googleStates.set(state, { expiresAt: Date.now() + 10 * 60 * 1000,
-    linkAccountId, linkHash: link ? sha256Hex(link) : null, redirectUri });
+    linkAccountId, linkHash: link ? sha256Hex(link) : null, pollHash, redirectUri });
   const params = new URLSearchParams({
     client_id: GOOGLE_CLIENT_ID, redirect_uri: redirectUri,
     response_type: 'code', scope: 'openid email profile',
@@ -3020,6 +3030,15 @@ async function handleGoogleCallback(req, res, url) {
     return googlePage(res, 409, 'Vínculo Google',
       '<p>' + resolved.message + '</p><p>Volte ao X1 ARENA.</p>');
   if (entry.linkHash) googleLinkCodes.delete(entry.linkHash);
+  if (entry.pollHash) {
+    const pe = googlePolls.get(entry.pollHash);
+    if (pe) { pe.accountId = resolved.player.id; pe.expiresAt = Date.now() + 2*60*1000; }
+    return googlePage(res, 200, 'Login confirmado',
+      '<p>Login confirmado, <b>' + resolved.player.name.replace(/[<>&]/g, '') +
+      '</b>!</p><p>Voltando ao X1 ARENA…</p>' +
+      '<p><a href="x1arena://login" style="display:inline-block;padding:14px 26px;border-radius:999px;background:#ffb020;color:#111;font-weight:bold;text-decoration:none">VOLTAR AO JOGO</a></p>' +
+      '<script>setTimeout(function(){location.href="x1arena://login";},700);</script>');
+  }
   const loginCode = newShortCode(8);
   googleLoginCodes.set(sha256Hex(loginCode),
     { accountId: resolved.player.id, expiresAt: Date.now() + 10 * 60 * 1000 });
@@ -3360,6 +3379,34 @@ function handleRankMessage(client, msg) {
       const origin = client.origin || 'http://localhost';
       return wsSend(client.socket, { t: 'rank_google_link',
         url: origin + '/auth/google/start?link=' + encodeURIComponent(linkCode) });
+    }
+    case 'rank_google_poll_start': { // v3.45 sem codigo manual
+      if (!GOOGLE_CONFIGURED) return rankError(client,'google_not_configured','O login com Google ainda não foi configurado neste servidor.');
+      if (msg.link && !client.accountId) return rankError(client,'not_authenticated','Entre na sua conta primeiro.');
+      if (googleRateLimited(client)) return rankError(client,'google_rate','Muitas tentativas. Espera um pouco.');
+      pruneGoogleMaps();
+      const poll = crypto.randomBytes(24).toString('base64url');
+      googlePolls.set(sha256Hex(poll), { accountId:null, error:null,
+        linkAccountId: msg.link ? client.accountId : null,
+        expiresAt: Date.now() + 10*60*1000 });
+      const origin = client.origin || serverOrigin({headers:{}});
+      return wsSend(client.socket,{t:'rank_google_poll',poll,
+        url:origin+'/auth/google/start?poll='+encodeURIComponent(poll)});
+    }
+    case 'rank_google_poll': {
+      pruneGoogleMaps();
+      const hash = sha256Hex(String(msg.poll||''));
+      const pe = googlePolls.get(hash);
+      if (!pe || pe.expiresAt < Date.now())
+        return wsSend(client.socket,{t:'rank_google_poll_state',state:'expired'});
+      if (!pe.accountId)
+        return wsSend(client.socket,{t:'rank_google_poll_state',state:'waiting'});
+      googlePolls.delete(hash);
+      const player = rankedDb.players[pe.accountId];
+      if (!player) return wsSend(client.socket,{t:'rank_google_poll_state',state:'expired'});
+      const token = rotateSessionToken(player); saveRankedDb();
+      attachAccount(client,player);
+      return sendAuthOk(client,player,{token});
     }
     case 'rank_google_code': {
       if (!GOOGLE_CONFIGURED)
@@ -5007,7 +5054,8 @@ server.on('upgrade', (req, socket) => {
       case 'rank_auth': case 'rank_name': case 'rank_queue':
       case 'rank_profile': case 'rank_leaderboard': case 'rank_report':
       case 'rank_google': case 'rank_google_link_start':
-      case 'rank_google_code': case 'rank_logout': // v2.02
+      case 'rank_google_code': case 'rank_google_poll_start':
+      case 'rank_google_poll': case 'rank_logout': // v2.02/v3.45
       case 'rank_wallet': case 'rank_daily_claim': // v2.04
       case 'rank_mission_claim': case 'rank_buy_skin':
       case 'rank_gift_skin': // v2.11
