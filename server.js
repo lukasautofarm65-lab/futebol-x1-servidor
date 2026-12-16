@@ -1546,13 +1546,13 @@ const COSMETIC_CATALOG = {
   ball_cosmica: { type: 'ball', diamonds: 650 },
   ball_edicao: { type: 'ball', diamonds: 650 },
   ball_mestre: { type: 'ball', master: true }, // v3.33 Mestre 2020+
-  trail_fumaca: { type: 'trail', coins: 800 },
+  trail_fumaca: { type: 'trail', coins: 200 }, // COMUM v4.25
   trail_fogo: { type: 'trail', diamonds: 100 },
   trail_eletrica: { type: 'trail', diamonds: 100 },
-  trail_estrelas: { type: 'trail', coins: 2000 },
-  trail_particulas: { type: 'trail', coins: 2000 },
-  trail_verde: { type: 'trail', coins: 800 },
-  trail_roxa: { type: 'trail', coins: 2000 },
+  trail_estrelas: { type: 'trail', coins: 650 }, // RARA v4.25
+  trail_particulas: { type: 'trail', coins: 650 }, // RARA v4.25
+  trail_verde: { type: 'trail', coins: 200 }, // COMUM v4.25
+  trail_roxa: { type: 'trail', coins: 650 }, // RARA v4.25
   trail_dourada: { type: 'trail', diamonds: 250 },
   trail_cosmica: { type: 'trail', diamonds: 550 },
   trail_diamantes: { type: 'trail', diamonds: 550 },

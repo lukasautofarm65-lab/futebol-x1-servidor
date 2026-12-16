@@ -1,6 +1,7 @@
 // v4.25 portais (Lucas): Azul COMUM 150 ouros, Roxo RARA
 // 300 ouros, Fogo/Eletrico EPICA 150 diamantes, Dourado
-// LENDARIA 350, Cosmico MITICA 600. Mestre 2020+ intacto.
+// LENDARIA 350, Cosmico MITICA 600. Rastros COMUM 200,
+// RARA 650 ouros. Mestre 2020+ intacto.
 const fs = require('fs');
 const path = require('path');
 const srv = require('./server.js');
@@ -44,6 +45,26 @@ t(srv.SKIN_CATALOG.time_botafogo.coins === 600 &&
   srv.COSMETIC_CATALOG.celeb_confetes.coins === 200 &&
   srv.COSMETIC_CATALOG.celeb_neon.coins === 600,
   'precos anteriores preservados');
+const trails = {
+  trail_fumaca: ['["trail","trail_fumaca","Rastro de Fumaça","COMUM","coins",200,', 200],
+  trail_verde: ['["trail","trail_verde","Energia Verde","COMUM","coins",200,', 200],
+  trail_estrelas: ['["trail","trail_estrelas","Rastro de Estrelas","RARA","coins",650,', 650],
+  trail_particulas: ['["trail","trail_particulas","Partículas Luminosas","RARA","coins",650,', 650],
+  trail_roxa: ['["trail","trail_roxa","Energia Roxa","RARA","coins",650,', 650],
+};
+for (const [id, [cli, price]] of Object.entries(trails)) {
+  const c = srv.COSMETIC_CATALOG[id];
+  t(c && c.type === 'trail' && c.coins === price && !c.diamonds,
+    id + ' servidor ' + price + ' ouros ' + JSON.stringify(c));
+  const p = srv.cosmeticPrice(id);
+  t(p && p.currency === 'coins' && p.price === price,
+    id + ' cosmeticPrice ' + JSON.stringify(p));
+  t(h.includes(cli), 'cliente ' + id + ' ' + price + ' ouros');
+}
+t(srv.COSMETIC_CATALOG.trail_fogo.diamonds === 100 &&
+  srv.COSMETIC_CATALOG.trail_dourada.diamonds === 250 &&
+  srv.COSMETIC_CATALOG.trail_mestre.master === true,
+  'demais rastros intactos');
 t(h.includes('<div id="ver">v4.25</div>'), 'rotulo v4.25');
-console.log('precos portais v425', (n - bad) + '/' + n);
+console.log('precos portais+rastros v425', (n - bad) + '/' + n);
 process.exit(bad ? 1 : 0);
