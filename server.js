@@ -1340,10 +1340,10 @@ const SKIN_CATALOG = {
   skin_padrao_vermelha: { free: true, defaultOnly: true },
   // v3.08 skins de times + Mestre; v4.04 Botafogo vira COMUM
   // compravel (quem ja tinha mantem a posse).
-  time_botafogo: { coins: 1500 }, // Botafogo COMUM
-  time_fluminense: { coins: 1500 }, // Fluminense COMUM
-  time_palmeiras: { coins: 3500 }, // Palmeiras RARA
-  time_corinthians: { coins: 3500 }, // Corinthians RARA
+  time_botafogo: { coins: 600 }, // Botafogo COMUM (v4.21)
+  time_fluminense: { coins: 600 }, // Fluminense COMUM (v4.21)
+  time_palmeiras: { coins: 1500 }, // Palmeiras RARA (v4.21)
+  time_corinthians: { coins: 1500 }, // Corinthians RARA (v4.21)
   time_flamengo: { diamonds: 180 }, // Flamengo EPICA
   time_gremio: { diamonds: 180 }, // Gremio EPICA
   time_liverpool: { diamonds: 450 }, // Liverpool LENDARIA
@@ -1537,7 +1537,7 @@ const COSMETIC_CATALOG = {
   // normalize concede/mantem equipada, conta nova nasce com ela.
   ball_classica: { type: 'ball', free: true, defaultOnly: true },
   ball_tecnologica: { type: 'ball', coins: 2500 },
-  ball_flamejante: { type: 'ball', diamonds: 120 },
+  ball_flamejante: { type: 'ball', coins: 1000 }, // COMUM v4.21
   ball_eletrica: { type: 'ball', diamonds: 120 },
   ball_espacial: { type: 'ball', diamonds: 120 },
   ball_dourada: { type: 'ball', diamonds: 300 },
@@ -4401,7 +4401,7 @@ function joinRoom(client, room, viaCode) {
 // os jogadores (mitica>lendaria>epica>rara>comum). Servidor
 // decide a partir do equipado validado (posse + 2020+ Mestre).
 const BALL_RARITY333 = { ball_arena: 0, ball_classica: 0,
-  ball_futurista: 1, ball_tecnologica: 1, ball_flamejante: 2,
+  ball_futurista: 1, ball_tecnologica: 1, ball_flamejante: 0, // v4.21 comum
   ball_eletrica: 2, ball_espacial: 2, ball_dourada: 3,
   ball_lendaria: 3, ball_cosmica: 4, ball_edicao: 4,
   ball_mestre: 4 };
