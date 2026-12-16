@@ -1530,19 +1530,19 @@ function migrateLegacySkins(player, auditIn) {
 // sem handler de compra aqui.
 const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal', 'banner'];
 const COSMETIC_CATALOG = {
-  ball_arena: { type: 'ball', free: true },
+  ball_arena: { type: 'ball', coins: 200 }, // COMUM v4.22
   // v3.81 (Lucas): Bola Classica NAO e skin nem item de loja/
   // inventario - e a bola padrao preta/branca de quem nao tem
   // skin de bola. free/defaultOnly: sem preco (compra recusada),
   // normalize concede/mantem equipada, conta nova nasce com ela.
   ball_classica: { type: 'ball', free: true, defaultOnly: true },
-  ball_tecnologica: { type: 'ball', coins: 2500 },
-  ball_flamejante: { type: 'ball', coins: 1000 }, // COMUM v4.21
+  ball_tecnologica: { type: 'ball', coins: 600 }, // RARA v4.22
+  ball_flamejante: { type: 'ball', coins: 200 }, // COMUM v4.22
   ball_eletrica: { type: 'ball', diamonds: 120 },
   ball_espacial: { type: 'ball', diamonds: 120 },
   ball_dourada: { type: 'ball', diamonds: 300 },
   ball_lendaria: { type: 'ball', diamonds: 300 },
-  ball_futurista: { type: 'ball', coins: 2500 },
+  ball_futurista: { type: 'ball', coins: 600 }, // RARA v4.22
   ball_cosmica: { type: 'ball', diamonds: 650 },
   ball_edicao: { type: 'ball', diamonds: 650 },
   ball_mestre: { type: 'ball', master: true }, // v3.33 Mestre 2020+
