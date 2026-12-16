@@ -1560,11 +1560,11 @@ const COSMETIC_CATALOG = {
   emoji_feliz: { type: 'emoji', coins: 300 },
   emoji_raivoso: { type: 'emoji', coins: 300 },
   emoji_surpreso: { type: 'emoji', coins: 300 },
-  emoji_rindo: { type: 'emoji', diamonds: 140 }, // v3.70 MITICA (Lucas)
-  emoji_troll: { type: 'emoji', diamonds: 90 },
-  emoji_chorando: { type: 'emoji', coins: 900 },
-  emoji_confuso: { type: 'emoji', coins: 900 },
-  emoji_impressionado: { type: 'emoji', diamonds: 90 },
+  emoji_rindo: { type: 'emoji', diamonds: 150 }, // v4.23 MITICA (Lucas)
+  emoji_troll: { type: 'emoji', diamonds: 150 }, // v4.23 EPICA
+  emoji_chorando: { type: 'emoji', diamonds: 150 }, // v4.23 RARA
+  emoji_confuso: { type: 'emoji', diamonds: 150 }, // v4.23 RARA
+  emoji_impressionado: { type: 'emoji', diamonds: 150 }, // v4.23 EPICA
   emoji_vitorioso: { type: 'emoji', coins: 300 }, // v3.28 COMUM
   emoji_especial: { type: 'emoji', coins: 300 }, // v3.28 COMUM
   emoji_mestre: { type: 'emoji', master: true }, // v3.27 exclusivo Mestre 2020+
