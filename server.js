@@ -1347,21 +1347,21 @@ const SKIN_CATALOG = {
   time_barcelona: { diamonds: 950 }, // Barcelona MITICA
   mestre: { master: true }, // exclusiva 2020 pts
 };
-// v3.78 masterTrial378 (Lucas): skin Mestre liberada p/ qualquer
-// um EQUIPAR/TESTAR temporariamente, sem compra e sem posse
-// permanente (skinsOwned nao muda). Reverter = false aqui e no
-// cliente; quem nao tem 2020+ volta a nao poder equipar.
-const MASTER_SKIN_TRIAL378 = true;
+// master2020 (Lucas): trial encerrado. Skin Mestre so
+// coleta/equipa/usa com 2020+ pts atuais; posse antiga nao
+// libera uso abaixo de Mestre.
+const MASTER_SKIN_TRIAL378 = false;
 function canEquipSkin378(player, skin) {
+  if (skin === 'mestre')
+    return !!player && (player.points || 0) >= 2020 &&
+      Array.isArray(player.skinsOwned) &&
+      player.skinsOwned.includes('mestre');
   return !!(SKIN_CATALOG[skin] && SKIN_CATALOG[skin].defaultOnly) ||
-    player.skinsOwned.includes(skin) ||
-    (MASTER_SKIN_TRIAL378 && skin === 'mestre');
+    player.skinsOwned.includes(skin);
 }
-// v3.86 emojiTrial386 (Lucas): emoji Mestre liberado p/ qualquer
-// um EQUIPAR/USAR temporariamente, sem compra e sem posse
-// permanente (cosmeticsOwned nao muda). Reverter = false aqui e
-// no cliente; quem nao tem 2020+ volta a nao poder usar.
-const MASTER_EMOJI_TRIAL386 = true;
+// master2020 (Lucas): trial encerrado. Emoji Mestre so
+// coleta/equipa/usa com 2020+ pts atuais.
+const MASTER_EMOJI_TRIAL386 = false;
 function canUseMasterEmoji386(player) {
   return MASTER_EMOJI_TRIAL386 ||
     (!!player && (player.points || 0) >= 2020);
@@ -2483,7 +2483,8 @@ function profileOf(player) {
     cosmeticsOwned: (player.cosmeticsOwned || []).slice(),
     equippedCosmetics: Object.assign({}, player.equippedCosmetics),
     favorites: (player.favorites || []).slice(),
-    masterSkinUnlocked: player.skinsOwned.includes('mestre'),
+    masterSkinUnlocked: (player.points || 0) >= 2020 &&
+      player.skinsOwned.includes('mestre'),
     masterSkinTrial: MASTER_SKIN_TRIAL378, // v3.78 teste p/ todos
     masterEmojiTrial: MASTER_EMOJI_TRIAL386, // v3.86 teste p/ todos
     instagramEventClaimed: !!(player.instagramEvent400 &&
