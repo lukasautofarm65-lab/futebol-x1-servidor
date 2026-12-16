@@ -1727,15 +1727,15 @@ const MISSION_DEFS = [
   { id: 'play10', key: 'play', target: 10, reward: { coins: 20, diamonds: 0 },
     desc: 'Jogue 10 partidas ranqueadas' },
   { id: 'win10', key: 'win', target: 10, reward: { coins: 20, diamonds: 0 },
-    desc: 'Ganhe 10 partidas ranqueadas' },
+    desc: 'Vença 10 partidas ranqueadas' },
   { id: 'goals10', key: 'goals', target: 10, reward: { coins: 20, diamonds: 0 },
-    desc: 'Marque 10 gols na ranqueada' },
+    desc: 'Marque 10 gols em partidas ranqueadas' },
   { id: 'play20', key: 'play', target: 20, reward: { coins: 50, diamonds: 0 },
     desc: 'Jogue 20 partidas ranqueadas' },
   { id: 'win20', key: 'win', target: 20, reward: { coins: 70, diamonds: 0 },
-    desc: 'Ganhe 20 partidas ranqueadas' },
+    desc: 'Vença 20 partidas ranqueadas' },
   { id: 'goals20', key: 'goals', target: 20, reward: { coins: 20, diamonds: 0 },
-    desc: 'Marque 20 gols na ranqueada' },
+    desc: 'Marque 20 gols em partidas ranqueadas' },
 ];
 const MISSION_TOTAL_COINS403 =
   MISSION_DEFS.reduce((a, d) => a + d.reward.coins, 0); // 200
@@ -1935,9 +1935,9 @@ function normalizePlayer(p, auditIn) {
       ? [...new Set(m.claimed.filter(id =>
           MISSION_DEFS.some(d => d.id === id)))] : [],
   };
-  const d = (p.daily && typeof p.daily === 'object') ? p.daily : {};
-  p.daily = { lastDay: typeof d.lastDay === 'string' ? d.lastDay : '',
-              streak: nonNegInt(d.streak, 0) };
+  // semRecompensaDiaria405 (Lucas): recompensa diaria removida
+  // do jogo; campo daily legado e descartado na normalizacao.
+  delete p.daily;
   // v4.00 evento Instagram +30 diamantes: 1x por conta
   const ig = (p.instagramEvent400 &&
     typeof p.instagramEvent400 === 'object') ? p.instagramEvent400 : {};
@@ -2331,7 +2331,6 @@ function createAccount(name, google) {
     favorites: [],
     friends: [],
     missions: freshMissions(dayKey(now)),
-    daily: { lastDay: '', streak: 0 },
     instagramEvent400: { claimedAt: 0 }, // v4.00
   });
   rankedDb.players[id] = player;
@@ -2441,9 +2440,6 @@ function profileOf(player) {
     friendCode: player.id,
     online: onlineCount(),
     missions: missionsView(player),
-    daily: { streak: player.daily.streak,
-             lastDay: player.daily.lastDay,
-             canClaim: player.daily.lastDay !== dayKey() },
     shop: shopView(player), // v2.11 (campo novo; cliente antigo ignora)
     event: null, // sem evento real ativo (nao inventar)
   };
@@ -3550,22 +3546,14 @@ function handleRankMessage(client, msg) {
       if (!player) return;
       return sendWallet(client, player);
     }
-    case 'rank_daily_claim': { // v2.04 recompensa diaria
+    case 'rank_daily_claim': { // semRecompensaDiaria405
+      // Lucas removeu a recompensa diaria: nao credita nada.
+      // Cliente antigo recebe erro claro e atualiza o jogo.
       const player = requirePlayer(client);
       if (!player) return;
-      const today = dayKey();
-      if (player.daily.lastDay === today)
-        return rankError(client, 'daily_done',
-          'Você já pegou a recompensa de hoje. Volta amanhã!');
-      const streak = player.daily.lastDay === prevDayKey(today)
-        ? player.daily.streak + 1 : 1;
-      const coins = 50 + 10 * Math.min(streak, 7);
-      const diamonds = 2 + (streak % 7 === 0 ? 5 : 0);
-      player.coins += coins;
-      player.diamonds += diamonds;
-      player.daily = { lastDay: today, streak };
-      scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
-      return sendWallet(client, player, { coins, diamonds, streak });
+      return rankError(client, 'daily_removed',
+        'A recompensa diária foi removida. Ganhe ouro nas ' +
+        'Missões do dia!');
     }
     case 'rank_instagram_claim400': { // v4.00 +30💎 1x por conta
       const player = requirePlayer(client);
