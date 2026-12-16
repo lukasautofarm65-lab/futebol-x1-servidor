@@ -803,15 +803,16 @@ async function googleTests() {
     const h2 = await health(port);
     check('segundo login mesmo sub nao duplica conta',
       g2Ok.playerId === g1Ok.playerId && h2.ranked.players === 1);
-    // vinculo duplicado em outra conta recusado
+    // v3.50: e-mail ja vinculado entra direto na conta dele
     const other1 = new Client(port, 'Other'); await other1.connect();
     other1.send({ t: 'rank_auth', name: 'OtherGame' });
     await other1.waitFor(m => m.t === 'rank_auth_ok');
     other1.clear();
     other1.send({ t: 'rank_google', idToken: signJwt(baseClaims('sub-google-1')) });
-    const conflict = await other1.waitFor(m => m.t === 'rank_error');
-    check('vinculo de sub ja usado em outra conta recusado (sem mesclar)',
-      conflict.code === 'google_conflict');
+    const switched = await other1.waitFor(m => m.t === 'rank_auth_ok' || m.t === 'rank_error');
+    check('e-mail ja vinculado entra direto na conta dele (sem mesclar)',
+      switched.t === 'rank_auth_ok' && switched.playerId === g1Ok.playerId &&
+      switched.profile.googleLinked === true);
     // vinculo legitimo + login posterior cai na mesma conta
     const carolG = new Client(port, 'CarolG'); await carolG.connect();
     carolG.send({ t: 'rank_auth', name: 'CarolGame' });
@@ -896,7 +897,7 @@ async function googleTests() {
     check('vinculo pelo navegador cai na conta existente',
       daveCodeOk.playerId === daveOk.playerId &&
       daveCodeOk.profile.googleLinked === true);
-    // conflito pelo navegador
+    // v3.50: pelo navegador tambem entra na conta do e-mail
     const erinG = new Client(port, 'ErinG'); await erinG.connect();
     erinG.send({ t: 'rank_auth', name: 'ErinGame' });
     await erinG.waitFor(m => m.t === 'rank_auth_ok');
@@ -911,8 +912,8 @@ async function googleTests() {
     erinG.clear();
     erinG.send({ t: 'rank_profile' });
     const erinProf = await erinG.waitFor(m => m.t === 'rank_profile');
-    check('conflito pelo navegador: pagina de erro, sem vincular/mesclar',
-      cb3.status === 409 && cb3.body.includes('já está vinculada a outro jogador') &&
+    check('navegador: e-mail ja vinculado gera codigo p/ conta dele, sem mesclar',
+      cb3.status === 200 && /[A-Z2-9]{4}-[A-Z2-9]{4}/.test(cb3.body) &&
       erinProf.profile.googleLinked === false);
     // state invalido
     const cbBad = await httpGet(port, '/auth/google/callback?code=mock-link&state=lixo');

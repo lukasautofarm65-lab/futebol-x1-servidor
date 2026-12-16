@@ -2866,17 +2866,26 @@ async function verifyGoogleIdToken(idToken) {
     email: typeof claims.email === 'string' ? claims.email : null,
     emailVerified };
 }
-// Resolve conta pelo sub: login sem duplicar, cadastro automatico
-// ou vinculo (com conflito recusado, sem mesclar contas).
+// Resolve conta pelo sub (v3.50, regra simples do Lucas):
+// e-mail ja vinculado entra DIRETO na conta dele, mesmo se o
+// aparelho tinha outra conta local/temporaria autenticada (ex.:
+// depois de limpar os dados). E-mail sem conta vincula a conta
+// atual sem Google (preserva progresso) ou cria uma nova.
+// Nunca mescla progresso de contas diferentes.
 function resolveGoogleAccount(google, linkPlayer) {
   const existingId = googleSubIndex.get(google.sub);
-  if (linkPlayer) {
-    if (existingId && existingId !== linkPlayer.id)
-      return { error: 'google_conflict',
-        message: 'Esta conta Google já está vinculada a outro jogador. Nada foi mesclado.' };
-    if (linkPlayer.googleSub && linkPlayer.googleSub !== google.sub)
-      return { error: 'google_already_linked',
-        message: 'Sua conta já tem um Google vinculado. Desvincule antes de trocar.' };
+  const existing = existingId ? rankedDb.players[existingId] : null;
+  if (existing) {
+    if (google.emailVerified) {
+      existing.emailVerified = true;
+      existing.email = google.email;
+      saveRankedDb();
+    }
+    return { player: existing, created: false,
+             switched: !linkPlayer || linkPlayer.id !== existing.id };
+  }
+  if (existingId) googleSubIndex.delete(google.sub); // indice orfao
+  if (linkPlayer && !linkPlayer.googleSub) {
     linkPlayer.googleSub = google.sub;
     googleSubIndex.set(google.sub, linkPlayer.id);
     if (google.emailVerified) {
@@ -2885,15 +2894,6 @@ function resolveGoogleAccount(google, linkPlayer) {
     }
     saveRankedDb();
     return { player: linkPlayer, linked: true };
-  }
-  if (existingId) {
-    const player = rankedDb.players[existingId];
-    if (google.emailVerified) {
-      player.emailVerified = true;
-      player.email = google.email;
-      saveRankedDb();
-    }
-    return { player, created: false };
   }
   const created = createAccount(sanitizeGoogleName(google.name), google);
   return { player: created.player, created: true,
