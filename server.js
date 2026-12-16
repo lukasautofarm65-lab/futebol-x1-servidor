@@ -4777,53 +4777,107 @@ function privacyPage() {
     'Mudanças relevantes de finalidade serão comunicadas no jogo ' +
     'ou nesta página antes de valerem.</p></section>');
 }
-function termsPage() { // v2.04
+function termsPage() { // v3.51 termos completos
+  const li = t => '<li>' + t + '</li>';
   return buildPublicPage('Termos de Uso',
-    '<section class="card"><h1>Termos de Uso</h1>' +
-    '<p><b>Última atualização:</b> 13 de dezembro de 2026.</p>' +
-    '<p>Ao jogar o <b>X1 ARENA</b> você concorda com estes termos. ' +
-    'Se não concordar, não use o jogo.</p>' +
-    '<h2>1. O jogo e a conta</h2>' +
-    '<p>O X1 ARENA é um duelo de futebol 1 contra 1, com salas ' +
-    'online, partida rápida contra o bot e modo ranqueado. Sua ' +
-    'conta guarda nome de jogador, patente, pontos, histórico, ' +
-    'conquistas, moedas, diamantes e skins. Guarde seu código de ' +
-    'recuperação: sem ele (e sem Google vinculado) podemos não ' +
-    'conseguir recuperar sua conta.</p>' +
-    '<h2>2. Regras da ranqueada</h2>' +
-    '<p>Patentes: Bronze (0–119), Prata (120–419), Ouro ' +
-    '(420–1.019), Diamante (1.020–2.019) e Mestre (2.020+). ' +
-    'Vitória validada vale +30 pontos, derrota −30 (piso 0) e ' +
-    'empate 0. Abandonar partida ranqueada conta como derrota. ' +
-    'Só o servidor valida resultado: trapaça, farm de pontos ' +
-    'combinado, uso de bots/scripts ou exploração de falhas ' +
-    'podem gerar punição, inclusive exclusão da conta.</p>' +
-    '<h2>3. Moedas, diamantes e skins</h2>' +
-    '<p>Moedas e diamantes são itens virtuais do jogo, sem valor ' +
-    'em dinheiro, não transferíveis e não reembolsáveis. Eles ' +
-    'compram apenas itens cosméticos (skins): nunca pontos, ' +
-    'patentes ou vantagem em partida.</p>' +
-    '<h2>4. Conduta</h2>' +
-    '<p>Use um nome de jogador respeitoso. São proibidos nomes ' +
-    'ofensivos, assédio, ameaças, discurso de ódio, spam e ' +
-    'qualquer tentativa de prejudicar outros jogadores ou o ' +
-    'servidor. Você pode denunciar abusos ' +
-    'dentro do jogo.</p>' +
-    '<h2>5. Exclusão de conta</h2>' +
-    '<p>Você pode excluir sua conta dentro do jogo ou pedindo ' +
-    'pelo suporte. A exclusão é definitiva: patente, pontos, ' +
-    'moedas, diamantes e skins são apagados e não voltam.</p>' +
-    '<h2>6. Disponibilidade</h2>' +
-    '<p>O jogo está em evolução e pode passar por manutenção, ' +
-    'atualizações e instabilidade. Podemos alterar regras, ' +
-    'recompensas e itens para manter o jogo justo, avisando ' +
-    'nesta página quando a mudança for relevante. Para jogar ' +
-    'ranqueada pode ser exigida a versão mais nova do jogo.</p>' +
-    '<h2>7. Privacidade e suporte</h2>' +
-    '<p>O uso dos seus dados está descrito na ' +
-    '<a href="/privacidade">Política de Privacidade</a>. ' +
-    'Dúvidas e suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' +
-    SUPPORT_EMAIL + '</a>.</p></section>');
+    '<section class="card"><h1>Termos de Uso — X1 ARENA</h1>' +
+    '<p><b>Última atualização:</b> 15 de dezembro de 2026.</p>' +
+    '<p>Ao baixar, acessar ou jogar o <b>X1 ARENA</b> você declara ' +
+    'que leu e concorda com estes Termos de Uso e com a ' +
+    '<a href="/privacidade">Política de Privacidade</a>. Se não ' +
+    'concordar, não use o jogo.</p>' +
+    '<h2>1. O jogo</h2><ul>' +
+    li('O X1 ARENA é um jogo de futebol de botão digital 1 contra 1, com partida rápida, modo offline contra o computador, modo ranqueado online, ranking, clubes, amigos, missões, loja de itens cosméticos e chat.') +
+    li('O jogo está em evolução contínua: modos, regras, recompensas, preços de itens virtuais, visual e balanceamento podem mudar a qualquer momento para manter o jogo justo e funcionando.') +
+    li('Para jogar online pode ser exigida a versão mais nova do jogo e conexão com a internet. O modo offline pode ficar disponível sem conexão após o primeiro acesso.') +
+    '</ul><h2>2. Conta e login</h2><ul>' +
+    li('O acesso é feito com conta Google. Você é responsável pela segurança da sua conta Google e por tudo o que acontecer na sua conta do jogo.') +
+    li('Cada pessoa deve usar a própria conta. É proibido vender, alugar, emprestar, transferir ou compartilhar conta, bem como criar contas para burlar punições, rankings ou recompensas.') +
+    li('O nome de jogador é escolhido na criação da conta e pode ser alterado apenas uma vez depois disso. Nomes ofensivos, enganosos ou que imitem a equipe do jogo podem ser alterados ou punidos.') +
+    li('Menores de idade devem jogar com conhecimento e acompanhamento do responsável.') +
+    '</ul><h2>3. Regras de jogo e ranqueada</h2><ul>' +
+    li('Patentes: Bronze (0–119), Prata (120–419), Ouro (420–1.019), Diamante (1.020–2.019) e Mestre (2.020+). Vitória ranqueada validada vale +30 pontos, derrota −30 (piso 0) e empate 0.') +
+    li('Somente o servidor valida resultados, pontos, recompensas e itens. Abandonar ou desistir de partida ranqueada conta como derrota; o adversário recebe a vitória.') +
+    li('Partidas casuais, offline e contra o computador não alteram pontos de patente.') +
+    li('O pareamento ranqueado pode colocar jogadores de qualquer patente um contra o outro.') +
+    li('Itens exclusivos de patente (ex.: Mestre) só ficam disponíveis enquanto você mantiver os pontos exigidos; ao cair de patente, podem ser desequipados.') +
+    '</ul><h2>4. Conduta proibida</h2><ul>' +
+    li('Trapaça de qualquer tipo: bots, scripts, automação, modificação do jogo, exploração de falhas (bugs), farm combinado de pontos/recompensas, conluio para manipular ranking ou partidas.') +
+    li('Assédio, ameaças, discurso de ódio, discriminação, conteúdo sexual envolvendo menores, spam, golpes, divulgação de dados pessoais de terceiros e qualquer conduta ilegal no chat, no nome ou em qualquer parte do jogo.') +
+    li('Tentativas de invadir, sobrecarregar, derrubar ou prejudicar o servidor, outros jogadores ou o funcionamento do jogo.') +
+    li('Engenharia reversa, cópia, redistribuição ou uso comercial do jogo, da marca, das artes e dos sons sem autorização.') +
+    '</ul><h2>5. Punições</h2>' +
+    '<p>Violar estes termos pode gerar, conforme a gravidade: ' +
+    'aviso, remoção de conteúdo, perda de pontos/recompensas/itens ' +
+    'obtidos indevidamente, suspensão temporária ou banimento ' +
+    'definitivo da conta, sem direito a compensação pelos itens ' +
+    'virtuais perdidos em razão da punição. Você pode denunciar ' +
+    'abusos dentro do jogo e recorrer pelo suporte.</p>' +
+    '<h2>6. Moedas, diamantes e itens virtuais</h2><ul>' +
+    li('Moedas, diamantes, skins, bolas, rastros, emojis, comemorações, portais, banners e demais itens são bens virtuais de uso dentro do jogo, sem valor em dinheiro.') +
+    li('Itens virtuais não podem ser sacados, transferidos entre jogadores, vendidos fora do jogo nem convertidos em dinheiro, prêmios ou qualquer bem real.') +
+    li('Itens cosméticos não dão vantagem em partida, pontos ou patente. O X1 ARENA não é jogo de azar: não há apostas, prêmios em dinheiro nem saque de valores.') +
+    li('Saldos, preços e recompensas gratuitas podem ser ajustados, corrigidos ou removidos em caso de erro, abuso ou balanceamento.') +
+    '</ul><h2>7. Compras (quando disponíveis)</h2>' +
+    '<p>Se compras forem oferecidas, o preço final será mostrado ' +
+    'antes da confirmação. Compras de itens virtuais são para uso ' +
+    'no jogo. Pedidos de reembolso podem ser feitos pelo suporte ' +
+    'e serão analisados conforme a legislação brasileira, ' +
+    'incluindo o direito de arrependimento quando aplicável. ' +
+    'Pagamentos devem ser feitos ' +
+    'somente pelos canais oficiais indicados no jogo; nunca pague ' +
+    'a terceiros prometendo itens, pontos ou contas.</p>' +
+    '<h2>8. Disponibilidade, manutenção e atualizações</h2>' +
+    '<p>O jogo pode passar por manutenção, instabilidade, ' +
+    'interrupções e atualizações. Não garantimos funcionamento ' +
+    'ininterrupto nem compatibilidade com todos os aparelhos. ' +
+    'Progresso e itens dependem do servidor e podem ser afetados ' +
+    'por falhas técnicas, migrações ou encerramento de serviços ' +
+    'de terceiros, apesar dos esforços razoáveis de preservação.</p>' +
+    '<h2>9. Encerramento do jogo ou de recursos</h2>' +
+    '<p style="font-size:.85em;line-height:1.55">O X1 ARENA é ' +
+    'oferecido sem garantia de continuidade. O jogo, seus ' +
+    'servidores, modos, rankings, eventos ou qualquer recurso ' +
+    'podem ser suspensos, alterados ou encerrados a qualquer ' +
+    'momento, com ou sem aviso prévio, por decisão do ' +
+    'desenvolvedor ou por motivos técnicos, legais ou ' +
+    'financeiros. Nesse caso, contas, patentes, pontos, moedas, ' +
+    'diamantes e itens virtuais podem deixar de estar ' +
+    'disponíveis, sem indenização ou compensação pela perda de ' +
+    'progresso ou de itens obtidos gratuitamente, ressalvados ' +
+    'os direitos que a legislação brasileira garante ao ' +
+    'consumidor e que não podem ser afastados por estes termos, ' +
+    'incluindo, quando aplicável, o tratamento de valores pagos ' +
+    'por conteúdo não entregue. Ao jogar, você reconhece e ' +
+    'aceita essa possibilidade.</p>' +
+    '<h2>10. Propriedade intelectual</h2>' +
+    '<p>O nome X1 ARENA, a identidade visual, artes, sons, código ' +
+    'e demais conteúdos do jogo pertencem aos seus respectivos ' +
+    'titulares e são protegidos por lei. Estes termos não ' +
+    'transferem nenhum direito de propriedade a você, apenas uma ' +
+    'licença pessoal, limitada, revogável e intransferível para ' +
+    'jogar.</p>' +
+    '<h2>11. Limitação de responsabilidade</h2>' +
+    '<p>Na máxima extensão permitida pela lei, o jogo é fornecido ' +
+    '&quot;como está&quot;, sem garantias de resultado, desempenho ' +
+    'ou ausência de erros. Nada nestes termos exclui ou limita ' +
+    'responsabilidades que a legislação brasileira não permite ' +
+    'excluir ou limitar.</p>' +
+    '<h2>12. Privacidade, exclusão e suporte</h2>' +
+    '<p>O tratamento dos seus dados está descrito na ' +
+    '<a href="/privacidade">Política de Privacidade</a>. Pedidos ' +
+    'sobre dados pessoais e exclusão de conta podem ser feitos ' +
+    'pelo suporte: <a href="mailto:' + SUPPORT_EMAIL + '">' +
+    SUPPORT_EMAIL + '</a>, que orientará o processo e os efeitos ' +
+    'sobre patente, pontos, moedas, diamantes e itens.</p>' +
+    '<h2>13. Alterações destes termos</h2>' +
+    '<p>Estes termos podem ser atualizados. A versão vigente é a ' +
+    'publicada nesta página, com a data acima. Continuar jogando ' +
+    'após uma alteração significa concordar com a nova versão.</p>' +
+    '<h2>14. Lei aplicável</h2>' +
+    '<p>Estes termos são regidos pelas leis do Brasil. Fica eleito ' +
+    'o foro do domicílio do consumidor para resolver disputas, ' +
+    'quando a lei assim determinar.</p></section>');
 }
 
 
