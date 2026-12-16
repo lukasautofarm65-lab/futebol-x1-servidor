@@ -1919,6 +1919,12 @@ function normalizePlayer(p, auditIn) {
   const d = (p.daily && typeof p.daily === 'object') ? p.daily : {};
   p.daily = { lastDay: typeof d.lastDay === 'string' ? d.lastDay : '',
               streak: nonNegInt(d.streak, 0) };
+  // v4.00 evento Instagram +30 diamantes: 1x por conta
+  const ig = (p.instagramEvent400 &&
+    typeof p.instagramEvent400 === 'object') ? p.instagramEvent400 : {};
+  p.instagramEvent400 = {
+    claimedAt: Number.isFinite(ig.claimedAt) && ig.claimedAt > 0
+      ? Math.floor(ig.claimedAt) : 0 };
   return p;
 }
 
@@ -2307,6 +2313,7 @@ function createAccount(name, google) {
     friends: [],
     missions: freshMissions(dayKey(now)),
     daily: { lastDay: '', streak: 0 },
+    instagramEvent400: { claimedAt: 0 }, // v4.00
   });
   rankedDb.players[id] = player;
   if (player.googleSub) googleSubIndex.set(player.googleSub, id);
@@ -2409,6 +2416,8 @@ function profileOf(player) {
     masterSkinUnlocked: player.skinsOwned.includes('mestre'),
     masterSkinTrial: MASTER_SKIN_TRIAL378, // v3.78 teste p/ todos
     masterEmojiTrial: MASTER_EMOJI_TRIAL386, // v3.86 teste p/ todos
+    instagramEventClaimed: !!(player.instagramEvent400 &&
+      player.instagramEvent400.claimedAt), // v4.00 1x por conta
     nameChangesLeft: Math.max(0, 1 - (player.nameChangesUsed || 0)), // v3.08
     friendCode: player.id,
     online: onlineCount(),
@@ -3538,6 +3547,21 @@ function handleRankMessage(client, msg) {
       player.daily = { lastDay: today, streak };
       scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player, { coins, diamonds, streak });
+    }
+    case 'rank_instagram_claim400': { // v4.00 +30💎 1x por conta
+      const player = requirePlayer(client);
+      if (!player) return;
+      if (!player.instagramEvent400 ||
+          typeof player.instagramEvent400 !== 'object')
+        player.instagramEvent400 = { claimedAt: 0 };
+      if (player.instagramEvent400.claimedAt)
+        return sendWallet(client, player, null,
+          { instagramEvent400: 'already' });
+      player.instagramEvent400.claimedAt = Date.now();
+      player.diamonds = (player.diamonds || 0) + 30;
+      scheduleSaveRankedDb();
+      return sendWallet(client, player, { diamonds: 30 },
+        { instagramEvent400: 'claimed' });
     }
     case 'rank_mission_claim': { // v2.04
       const player = requirePlayer(client);
@@ -5187,6 +5211,7 @@ server.on('upgrade', (req, socket) => {
       case 'rank_google_code': case 'rank_google_poll_start':
       case 'rank_google_poll': case 'rank_logout': // v2.02/v3.45
       case 'rank_wallet': case 'rank_daily_claim': // v2.04
+      case 'rank_instagram_claim400': // v4.00 +30 diamantes 1x
       case 'rank_mission_claim': case 'rank_buy_skin':
       case 'rank_gift_skin': // v2.11
       case 'rank_equip_skin': case 'rank_buy_item': // v2.12
