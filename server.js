@@ -1568,11 +1568,11 @@ const COSMETIC_CATALOG = {
   emoji_vitorioso: { type: 'emoji', coins: 300 }, // v3.28 COMUM
   emoji_especial: { type: 'emoji', coins: 300 }, // v3.28 COMUM
   emoji_mestre: { type: 'emoji', master: true }, // v3.27 exclusivo Mestre 2020+
-  celeb_confetes: { type: 'celebration', free: true },
+  celeb_confetes: { type: 'celebration', coins: 200 }, // COMUM v4.24
   celeb_fogos: { type: 'celebration', diamonds: 150 },
   celeb_explosao: { type: 'celebration', diamonds: 150 },
-  celeb_estrelas: { type: 'celebration', coins: 3000 },
-  celeb_neon: { type: 'celebration', coins: 3000 },
+  celeb_estrelas: { type: 'celebration', coins: 600 }, // RARA v4.24
+  celeb_neon: { type: 'celebration', coins: 600 }, // RARA v4.24
   celeb_dourada: { type: 'celebration', diamonds: 350 },
   celeb_cosmica: { type: 'celebration', diamonds: 750 },
   celeb_lendaria: { type: 'celebration', diamonds: 750 },
@@ -1599,7 +1599,7 @@ const COSMETIC_CATALOG = {
   banner_mestre: { type: 'banner', master: true }, // v3.08 exclusivo Mestre 2020+
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_classica', trail: null, // v3.81 padrao
-  emoji: null, celebration: 'celeb_confetes', portal: null,
+  emoji: null, celebration: null, portal: null, // v4.24 Confetes 200
   banner: 'banner_botafogo' };
 function cosmeticPrice(item) {
   const c = COSMETIC_CATALOG[item];
@@ -2434,7 +2434,7 @@ function createAccount(name, google) {
     // v4.06: conta nova nasce com uma padrao listrada sorteada
     defaultSkin: randomDefaultSkin406(),
     skinsOwned: [], equippedSkin: null,
-    cosmeticsOwned: ['ball_classica', 'celeb_confetes'], // v3.81
+    cosmeticsOwned: ['ball_classica'], // v4.24 Confetes compravel
     equippedCosmetics: Object.assign({}, COSMETIC_DEFAULTS),
     favorites: [],
     friends: [],
