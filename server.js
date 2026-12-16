@@ -1304,18 +1304,19 @@ function achievementMet(id, p) {
 const MIN_CLIENT_VERSION = 212; // v2.12 loja reconstruida
 const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
   5 * 60 * 1000); // env so p/ teste/ajuste operacional
-// Ordem de Lucas (2026-12-14): toda conta que entrar fica com
-// no minimo 10.000 de ouro e 10.000 de diamantes. Conta nova
-// ja nasce no piso; conta existente e completada ate o piso a
-// cada entrada (auth), sem reduzir quem tiver mais. Compras
-// debitam normalmente durante a sessao; ao entrar de novo o
-// piso e reaplicado. Idempotente: nunca credita alem do piso.
-const WALLET_FLOOR = 0; // v3.68 economia: sem piso 10k
-const START_COINS = 0, START_DIAMONDS = 0;
-function applyWalletFloor(player) { // v3.68: so saneia, nao completa saldo
+// Ordem de Lucas (2026-12-16): sempre que entrar, saldo minimo
+// de 5.000 DIAMANTES (ouro sem piso). Conta nova ja nasce com
+// 5.000; existente abaixo e completada a cada entrada (auth),
+// sem reduzir quem tiver mais. Compras debitam na sessao; ao
+// entrar de novo o piso reaplica. Idempotente, nunca alem.
+const WALLET_FLOOR = 5000; // piso de DIAMANTES (ordem Lucas 2026-12-16)
+const START_COINS = 0, START_DIAMONDS = WALLET_FLOOR;
+function applyWalletFloor(player) { // toda entrada: diamantes no minimo 5.000
   let changed = false;
   if (!Number.isFinite(player.coins) || player.coins < 0) { player.coins = 0; changed = true; }
-  if (!Number.isFinite(player.diamonds) || player.diamonds < 0) { player.diamonds = 0; changed = true; }
+  if (!Number.isFinite(player.diamonds) || player.diamonds < WALLET_FLOOR) {
+    player.diamonds = WALLET_FLOOR; changed = true;
+  }
   return changed;
 }
 // v2.06: 30 skins so diamantes + 10 so ouro + Mestre fora de
