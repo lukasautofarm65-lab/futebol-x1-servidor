@@ -1344,6 +1344,15 @@ function canEquipSkin378(player, skin) {
   return player.skinsOwned.includes(skin) ||
     (MASTER_SKIN_TRIAL378 && skin === 'mestre');
 }
+// v3.86 emojiTrial386 (Lucas): emoji Mestre liberado p/ qualquer
+// um EQUIPAR/USAR temporariamente, sem compra e sem posse
+// permanente (cosmeticsOwned nao muda). Reverter = false aqui e
+// no cliente; quem nao tem 2020+ volta a nao poder usar.
+const MASTER_EMOJI_TRIAL386 = true;
+function canUseMasterEmoji386(player) {
+  return MASTER_EMOJI_TRIAL386 ||
+    (!!player && (player.points || 0) >= 2020);
+}
 
 const LEGACY_SKIN_PRICES = {
   // v3.08 skins antigas removidas (reembolso na migracao)
@@ -1571,7 +1580,8 @@ function normalizeCosmetics(p) {
     // tambem barra, pois owned nao concede sem 2020+)
     for (const type of COSMETIC_TYPES) {
       const id = p.equippedCosmetics[type];
-      if (id && COSMETIC_CATALOG[id] && COSMETIC_CATALOG[id].master)
+      if (id && COSMETIC_CATALOG[id] && COSMETIC_CATALOG[id].master &&
+          !(MASTER_EMOJI_TRIAL386 && id === 'emoji_mestre'))
         p.equippedCosmetics[type] = COSMETIC_DEFAULTS[type];
     }
   }
@@ -1584,7 +1594,9 @@ function normalizeCosmetics(p) {
     const id = eq[type] === undefined ? COSMETIC_DEFAULTS[type] : eq[type];
     p.equippedCosmetics[type] =
       (id && COSMETIC_CATALOG[id] &&
-       COSMETIC_CATALOG[id].type === type && owned.includes(id))
+       COSMETIC_CATALOG[id].type === type &&
+       (owned.includes(id) ||
+        (MASTER_EMOJI_TRIAL386 && id === 'emoji_mestre')))
         ? id : COSMETIC_DEFAULTS[type];
   }
   p.favorites = Array.isArray(p.favorites)
@@ -2395,6 +2407,7 @@ function profileOf(player) {
     favorites: (player.favorites || []).slice(),
     masterSkinUnlocked: player.skinsOwned.includes('mestre'),
     masterSkinTrial: MASTER_SKIN_TRIAL378, // v3.78 teste p/ todos
+    masterEmojiTrial: MASTER_EMOJI_TRIAL386, // v3.86 teste p/ todos
     nameChangesLeft: Math.max(0, 1 - (player.nameChangesUsed || 0)), // v3.08
     friendCode: player.id,
     online: onlineCount(),
@@ -3759,10 +3772,12 @@ function handleRankMessage(client, msg) {
       const cat = COSMETIC_CATALOG[item];
       if (!cat || cat.type !== type)
         return rankError(client, 'item_unknown', 'Item desconhecido.');
-      if (cat.master && (player.points || 0) < 2020)
+      if (cat.master && (player.points || 0) < 2020 &&
+          !(MASTER_EMOJI_TRIAL386 && item === 'emoji_mestre'))
         return rankError(client, 'item_master_only',
           'Item exclusivo de quem alcança Mestre (2.020 pts).');
-      if (!player.cosmeticsOwned.includes(item))
+      if (!player.cosmeticsOwned.includes(item) &&
+          !(MASTER_EMOJI_TRIAL386 && item === 'emoji_mestre'))
         return rankError(client, 'item_not_owned',
           'Você ainda não tem esse item.');
       player.equippedCosmetics[type] = item;
@@ -4525,7 +4540,7 @@ function sendChatGlobalHistory(client) {
 function canSendMasterEmoji327(client) {
   const pl = client && client.accountId
     ? rankedDb.players[client.accountId] : null;
-  return !!pl && (pl.points || 0) >= 2020;
+  return !!pl && canUseMasterEmoji386(pl); // v3.86 teste p/ todos
 }
 function handleChatGlobal(client, msg) {
   if (!client.helloed)
@@ -5267,6 +5282,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   cosmeticPrice, validFavoriteKey, normalizeCosmetics,
   LEGACY_SKIN_PRICES, STARTER_SKIN, migrateLegacySkins,
   MASTER_SKIN_TRIAL378, canEquipSkin378, // v3.78 (teste)
+  MASTER_EMOJI_TRIAL386, canUseMasterEmoji386, // v3.86 (teste)
   WALLET_FLOOR, applyWalletFloor,
   // v2.50 ranking/clubes (teste)
   CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
