@@ -1,7 +1,8 @@
 // v4.25 portais (Lucas): Azul COMUM 150 ouros, Roxo RARA
 // 300 ouros, Fogo/Eletrico EPICA 150 diamantes, Dourado
 // LENDARIA 350, Cosmico MITICA 600. Rastros COMUM 200,
-// RARA 650 ouros. Mestre 2020+ intacto.
+// RARA 650; banners COMUM 300, RARA 600 ouros (Botafogo
+// era gratis/padrao). Mestre 2020+ intacto.
 const fs = require('fs');
 const path = require('path');
 const srv = require('./server.js');
@@ -65,6 +66,26 @@ t(srv.COSMETIC_CATALOG.trail_fogo.diamonds === 100 &&
   srv.COSMETIC_CATALOG.trail_dourada.diamonds === 250 &&
   srv.COSMETIC_CATALOG.trail_mestre.master === true,
   'demais rastros intactos');
+const banners = {
+  banner_botafogo: ['["banner","banner_botafogo","Banner Botafogo","COMUM","coins",300,', 300],
+  banner_fluminense: ['["banner","banner_fluminense","Banner Fluminense","COMUM","coins",300,', 300],
+  banner_palmeiras: ['["banner","banner_palmeiras","Banner Palmeiras","RARA","coins",600,', 600],
+  banner_corinthians: ['["banner","banner_corinthians","Banner Corinthians","RARA","coins",600,', 600],
+};
+for (const [id, [cli, price]] of Object.entries(banners)) {
+  const c = srv.COSMETIC_CATALOG[id];
+  t(c && c.type === 'banner' && c.coins === price && !c.free && !c.diamonds,
+    id + ' servidor ' + price + ' ouros ' + JSON.stringify(c));
+  const p = srv.cosmeticPrice(id);
+  t(p && p.currency === 'coins' && p.price === price,
+    id + ' cosmeticPrice ' + JSON.stringify(p));
+  t(h.includes(cli), 'cliente ' + id + ' ' + price + ' ouros');
+}
+t(srv.COSMETIC_DEFAULTS.banner === null,
+  'COSMETIC_DEFAULTS.banner null ' + srv.COSMETIC_DEFAULTS.banner);
+t(srv.COSMETIC_CATALOG.banner_flamengo.diamonds === 120 &&
+  srv.COSMETIC_CATALOG.banner_mestre.master === true,
+  'demais banners intactos');
 t(h.includes('<div id="ver">v4.25</div>'), 'rotulo v4.25');
-console.log('precos portais+rastros v425', (n - bad) + '/' + n);
+console.log('precos portais+rastros+banners v425', (n - bad) + '/' + n);
 process.exit(bad ? 1 : 0);

@@ -1586,10 +1586,10 @@ const COSMETIC_CATALOG = {
   portal_mestre: { type: 'portal', master: true }, // v3.33
   // v3.05 banners equipaveis (2 por raridade): fundo do nome no
   // lobby, perfil, perfil publico e linha do ranking global.
-  banner_botafogo: { type: 'banner', free: true }, // Botafogo COMUM
-  banner_fluminense: { type: 'banner', coins: 700 }, // Fluminense COMUM
-  banner_palmeiras: { type: 'banner', coins: 1800 }, // Palmeiras RARA
-  banner_corinthians: { type: 'banner', coins: 1800 }, // Corinthians RARA
+  banner_botafogo: { type: 'banner', coins: 300 }, // COMUM v4.25
+  banner_fluminense: { type: 'banner', coins: 300 }, // COMUM v4.25
+  banner_palmeiras: { type: 'banner', coins: 600 }, // RARA v4.25
+  banner_corinthians: { type: 'banner', coins: 600 }, // RARA v4.25
   banner_flamengo: { type: 'banner', diamonds: 120 }, // Flamengo ÉPICA
   banner_gremio: { type: 'banner', diamonds: 120 }, // Grêmio ÉPICA
   banner_liverpool: { type: 'banner', diamonds: 220 }, // Liverpool LENDÁRIA
@@ -1600,7 +1600,7 @@ const COSMETIC_CATALOG = {
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_classica', trail: null, // v3.81 padrao
   emoji: null, celebration: null, portal: null, // v4.24 Confetes 200
-  banner: 'banner_botafogo' };
+  banner: null }; // v4.25 Botafogo 300, sem banner padrao
 function cosmeticPrice(item) {
   const c = COSMETIC_CATALOG[item];
   if (!c || c.free || c.master) return null; // v3.08 Mestre nao comprável
@@ -2190,7 +2190,7 @@ function playerRankEntry(pl, position, category, me, clubRowsById) {
     clubName: club ? club.name : null,
     shield: club ? club.shield : null,
     skin: pl.equippedSkin || null,
-    banner: (pl.equippedCosmetics && pl.equippedCosmetics.banner) || 'banner_botafogo',
+    banner: (pl.equippedCosmetics && pl.equippedCosmetics.banner) || null, // v4.25
     rankName: rankNameFor(pl.points || 0),
     points: pl.points || 0, goals,
     value: category === 'goals' ? goals : (pl.points || 0),
@@ -3374,7 +3374,7 @@ function publicProfileOf(target, me) {
     clubShield: club ? club.shield : null,
     equippedSkin: (target.equippedSkin && SKIN_CATALOG[target.equippedSkin])
       ? target.equippedSkin : null,
-    banner: (target.equippedCosmetics && target.equippedCosmetics.banner) || 'banner_botafogo',
+    banner: (target.equippedCosmetics && target.equippedCosmetics.banner) || null, // v4.25
     friendCode: target.id,
     xp: target.xp || 0,
     stats: pack(st), casualStats: pack(cs),
@@ -4703,7 +4703,7 @@ function chatSkinBanner325(accountId) {
     : (pl ? ensureDefaultSkin406(pl) : STARTER_SKIN); // v4.06
   const b = pl && pl.equippedCosmetics && pl.equippedCosmetics.banner;
   const banner = (b && COSMETIC_CATALOG[b] &&
-    COSMETIC_CATALOG[b].type === 'banner') ? b : 'banner_botafogo';
+    COSMETIC_CATALOG[b].type === 'banner') ? b : null; // v4.25
   return { skin, banner };
 }
 function sendChatGlobalHistory(client) {
