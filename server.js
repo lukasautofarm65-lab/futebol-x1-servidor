@@ -1310,17 +1310,12 @@ const QUEUE_TIMEOUT_MS = Number(process.env.RANK_QUEUE_TIMEOUT_MS ||
 // cada entrada (auth), sem reduzir quem tiver mais. Compras
 // debitam normalmente durante a sessao; ao entrar de novo o
 // piso e reaplicado. Idempotente: nunca credita alem do piso.
-const WALLET_FLOOR = 10000;
-const START_COINS = WALLET_FLOOR, START_DIAMONDS = WALLET_FLOOR;
-function applyWalletFloor(player) {
+const WALLET_FLOOR = 0; // v3.68 economia: sem piso 10k
+const START_COINS = 0, START_DIAMONDS = 0;
+function applyWalletFloor(player) { // v3.68: so saneia, nao completa saldo
   let changed = false;
-  if (!Number.isFinite(player.coins) || player.coins < WALLET_FLOOR) {
-    player.coins = WALLET_FLOOR; changed = true;
-  }
-  if (!Number.isFinite(player.diamonds) ||
-      player.diamonds < WALLET_FLOOR) {
-    player.diamonds = WALLET_FLOOR; changed = true;
-  }
+  if (!Number.isFinite(player.coins) || player.coins < 0) { player.coins = 0; changed = true; }
+  if (!Number.isFinite(player.diamonds) || player.diamonds < 0) { player.diamonds = 0; changed = true; }
   return changed;
 }
 // v2.06: 30 skins so diamantes + 10 so ouro + Mestre fora de
@@ -1329,15 +1324,15 @@ function applyWalletFloor(player) {
 const SKIN_CATALOG = {
   // v3.08: so skins de times + Mestre; Botafogo e a padrao gratis
   time_botafogo: { free: true }, // Botafogo COMUM (padrao)
-  time_fluminense: { coins: 400 }, // Fluminense COMUM
-  time_palmeiras: { coins: 800 }, // Palmeiras RARA
-  time_corinthians: { coins: 900 }, // Corinthians RARA
-  time_flamengo: { diamonds: 45 }, // Flamengo EPICA
-  time_gremio: { diamonds: 50 }, // Gremio EPICA
-  time_liverpool: { diamonds: 95 }, // Liverpool LENDARIA
-  time_bayern: { diamonds: 100 }, // Bayern LENDARIA
-  time_real_madrid: { diamonds: 150 }, // Real Madrid MITICA
-  time_barcelona: { diamonds: 160 }, // Barcelona MITICA
+  time_fluminense: { coins: 1500 }, // Fluminense COMUM
+  time_palmeiras: { coins: 3500 }, // Palmeiras RARA
+  time_corinthians: { coins: 3500 }, // Corinthians RARA
+  time_flamengo: { diamonds: 180 }, // Flamengo EPICA
+  time_gremio: { diamonds: 180 }, // Gremio EPICA
+  time_liverpool: { diamonds: 450 }, // Liverpool LENDARIA
+  time_bayern: { diamonds: 450 }, // Bayern LENDARIA
+  time_real_madrid: { diamonds: 950 }, // Real Madrid MITICA
+  time_barcelona: { diamonds: 950 }, // Barcelona MITICA
   mestre: { master: true }, // exclusiva 2020 pts
 };
 
@@ -1457,67 +1452,67 @@ function migrateLegacySkins(player, auditIn) {
 const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal', 'banner'];
 const COSMETIC_CATALOG = {
   ball_arena: { type: 'ball', free: true },
-  ball_classica: { type: 'ball', coins: 250 },
-  ball_tecnologica: { type: 'ball', diamonds: 35 },
-  ball_flamejante: { type: 'ball', diamonds: 45 },
-  ball_eletrica: { type: 'ball', diamonds: 45 },
-  ball_espacial: { type: 'ball', diamonds: 55 },
-  ball_dourada: { type: 'ball', diamonds: 70 },
-  ball_lendaria: { type: 'ball', diamonds: 95 },
-  ball_futurista: { type: 'ball', coins: 900 },
-  ball_cosmica: { type: 'ball', diamonds: 80 },
-  ball_edicao: { type: 'ball', diamonds: 110 },
+  ball_classica: { type: 'ball', coins: 1000 },
+  ball_tecnologica: { type: 'ball', coins: 2500 },
+  ball_flamejante: { type: 'ball', diamonds: 120 },
+  ball_eletrica: { type: 'ball', diamonds: 120 },
+  ball_espacial: { type: 'ball', diamonds: 120 },
+  ball_dourada: { type: 'ball', diamonds: 300 },
+  ball_lendaria: { type: 'ball', diamonds: 300 },
+  ball_futurista: { type: 'ball', coins: 2500 },
+  ball_cosmica: { type: 'ball', diamonds: 650 },
+  ball_edicao: { type: 'ball', diamonds: 650 },
   ball_mestre: { type: 'ball', master: true }, // v3.33 Mestre 2020+
-  trail_fumaca: { type: 'trail', coins: 300 },
-  trail_fogo: { type: 'trail', diamonds: 40 },
-  trail_eletrica: { type: 'trail', diamonds: 40 },
-  trail_estrelas: { type: 'trail', diamonds: 35 },
-  trail_particulas: { type: 'trail', coins: 500 },
-  trail_verde: { type: 'trail', coins: 350 },
-  trail_roxa: { type: 'trail', diamonds: 38 },
-  trail_dourada: { type: 'trail', diamonds: 60 },
-  trail_cosmica: { type: 'trail', diamonds: 75 },
-  trail_diamantes: { type: 'trail', diamonds: 90 },
+  trail_fumaca: { type: 'trail', coins: 800 },
+  trail_fogo: { type: 'trail', diamonds: 100 },
+  trail_eletrica: { type: 'trail', diamonds: 100 },
+  trail_estrelas: { type: 'trail', coins: 2000 },
+  trail_particulas: { type: 'trail', coins: 2000 },
+  trail_verde: { type: 'trail', coins: 800 },
+  trail_roxa: { type: 'trail', coins: 2000 },
+  trail_dourada: { type: 'trail', diamonds: 250 },
+  trail_cosmica: { type: 'trail', diamonds: 550 },
+  trail_diamantes: { type: 'trail', diamonds: 550 },
   trail_mestre: { type: 'trail', master: true }, // v3.33
-  emoji_feliz: { type: 'emoji', coins: 150 },
-  emoji_raivoso: { type: 'emoji', coins: 200 },
-  emoji_surpreso: { type: 'emoji', coins: 200 },
-  emoji_rindo: { type: 'emoji', coins: 250 },
-  emoji_troll: { type: 'emoji', diamonds: 25 },
-  emoji_chorando: { type: 'emoji', coins: 250 },
-  emoji_confuso: { type: 'emoji', coins: 300 },
-  emoji_impressionado: { type: 'emoji', diamonds: 20 },
-  emoji_vitorioso: { type: 'emoji', coins: 200 }, // v3.28 COMUM
-  emoji_especial: { type: 'emoji', coins: 200 }, // v3.28 COMUM
+  emoji_feliz: { type: 'emoji', coins: 300 },
+  emoji_raivoso: { type: 'emoji', coins: 300 },
+  emoji_surpreso: { type: 'emoji', coins: 300 },
+  emoji_rindo: { type: 'emoji', coins: 900 },
+  emoji_troll: { type: 'emoji', diamonds: 90 },
+  emoji_chorando: { type: 'emoji', coins: 900 },
+  emoji_confuso: { type: 'emoji', coins: 900 },
+  emoji_impressionado: { type: 'emoji', diamonds: 90 },
+  emoji_vitorioso: { type: 'emoji', coins: 300 }, // v3.28 COMUM
+  emoji_especial: { type: 'emoji', coins: 300 }, // v3.28 COMUM
   emoji_mestre: { type: 'emoji', master: true }, // v3.27 exclusivo Mestre 2020+
   celeb_confetes: { type: 'celebration', free: true },
-  celeb_fogos: { type: 'celebration', diamonds: 40 },
-  celeb_explosao: { type: 'celebration', diamonds: 45 },
-  celeb_estrelas: { type: 'celebration', coins: 600 },
-  celeb_neon: { type: 'celebration', diamonds: 38 },
-  celeb_dourada: { type: 'celebration', diamonds: 65 },
-  celeb_cosmica: { type: 'celebration', diamonds: 80 },
-  celeb_lendaria: { type: 'celebration', diamonds: 100 },
+  celeb_fogos: { type: 'celebration', diamonds: 150 },
+  celeb_explosao: { type: 'celebration', diamonds: 150 },
+  celeb_estrelas: { type: 'celebration', coins: 3000 },
+  celeb_neon: { type: 'celebration', coins: 3000 },
+  celeb_dourada: { type: 'celebration', diamonds: 350 },
+  celeb_cosmica: { type: 'celebration', diamonds: 750 },
+  celeb_lendaria: { type: 'celebration', diamonds: 750 },
   celeb_mestre: { type: 'celebration', master: true }, // v3.33
-  portal_azul: { type: 'portal', coins: 700 },
-  portal_roxo: { type: 'portal', diamonds: 40 },
-  portal_cosmico: { type: 'portal', diamonds: 70 },
-  portal_fogo: { type: 'portal', diamonds: 50 },
-  portal_eletrico: { type: 'portal', diamonds: 50 },
-  portal_dourado: { type: 'portal', diamonds: 85 },
+  portal_azul: { type: 'portal', coins: 3500 },
+  portal_roxo: { type: 'portal', diamonds: 180 },
+  portal_cosmico: { type: 'portal', diamonds: 950 },
+  portal_fogo: { type: 'portal', diamonds: 180 },
+  portal_eletrico: { type: 'portal', diamonds: 180 },
+  portal_dourado: { type: 'portal', diamonds: 450 },
   portal_mestre: { type: 'portal', master: true }, // v3.33
   // v3.05 banners equipaveis (2 por raridade): fundo do nome no
   // lobby, perfil, perfil publico e linha do ranking global.
   banner_botafogo: { type: 'banner', free: true }, // Botafogo COMUM
-  banner_fluminense: { type: 'banner', coins: 300 }, // Fluminense COMUM
-  banner_palmeiras: { type: 'banner', coins: 600 }, // Palmeiras RARA
-  banner_corinthians: { type: 'banner', diamonds: 30 }, // Corinthians RARA
-  banner_flamengo: { type: 'banner', diamonds: 45 }, // Flamengo ÉPICA
-  banner_gremio: { type: 'banner', diamonds: 45 }, // Grêmio ÉPICA
-  banner_liverpool: { type: 'banner', diamonds: 65 }, // Liverpool LENDÁRIA
-  banner_bayern: { type: 'banner', diamonds: 80 }, // Bayern LENDÁRIA
-  banner_real_madrid: { type: 'banner', diamonds: 90 }, // Real Madrid MÍTICA
-  banner_barcelona: { type: 'banner', diamonds: 110 }, // Barcelona MÍTICA
+  banner_fluminense: { type: 'banner', coins: 700 }, // Fluminense COMUM
+  banner_palmeiras: { type: 'banner', coins: 1800 }, // Palmeiras RARA
+  banner_corinthians: { type: 'banner', coins: 1800 }, // Corinthians RARA
+  banner_flamengo: { type: 'banner', diamonds: 120 }, // Flamengo ÉPICA
+  banner_gremio: { type: 'banner', diamonds: 120 }, // Grêmio ÉPICA
+  banner_liverpool: { type: 'banner', diamonds: 220 }, // Liverpool LENDÁRIA
+  banner_bayern: { type: 'banner', diamonds: 220 }, // Bayern LENDÁRIA
+  banner_real_madrid: { type: 'banner', diamonds: 500 }, // Real Madrid MÍTICA
+  banner_barcelona: { type: 'banner', diamonds: 500 }, // Barcelona MÍTICA
   banner_mestre: { type: 'banner', master: true }, // v3.08 exclusivo Mestre 2020+
 };
 const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
@@ -1636,9 +1631,8 @@ function dailyOffer(at) {
   const basePrice = cost[currency];
   return { skin, currency, basePrice,
     // -30% arredondado p/ baixo, minimo 1
-    price: Math.max(1, Math.floor(basePrice *
-      (100 - OFFER_DISCOUNT_PCT) / 100)),
-    discountPct: OFFER_DISCOUNT_PCT,
+    price: basePrice, // v3.68 sem desconto furando a tabela
+    discountPct: 0,
     endsAt: day + 'T23:59:59-03:00' }; // fim do dia SP (UTC-3)
 }
 // Preco efetivo de compra hoje: oferta cobra com desconto,
@@ -1652,7 +1646,7 @@ function priceForSkin(skin, at) {
   const isOffer = offer.skin === skin;
   return { currency, basePrice, isOffer,
     price: isOffer ? offer.price : basePrice,
-    discountPct: isOffer ? OFFER_DISCOUNT_PCT : 0 };
+    discountPct: 0 };
 }
 const seasonalAvailable = at =>
   (at == null ? Date.now() : at) <= SEASONAL_ENDS_MS;
@@ -1661,10 +1655,7 @@ const seasonalAvailable = at =>
 // 5 coins por diamante pago (equivalente simples adotado:
 // ex. 25 diamantes -> 125 coins). Uma vez/dia SP, registrado
 // em rankedDb.shopAudit; presente NAO gera nem consome.
-function cashbackCoinsFor(currency, pricePaid) {
-  return currency === 'diamonds'
-    ? pricePaid * 5 : Math.floor(pricePaid * 0.2);
-}
+function cashbackCoinsFor(currency, pricePaid) { return 0; } // v3.68 sem cashback
 function shopView(player, at) {
   const t = at == null ? Date.now() : at;
   const sets = SKIN_SETS.map(set => {
@@ -2536,8 +2527,8 @@ function applyRankedMatch(matchId) {
     // v2.04 economia + missoes: dentro do processamento
     // idempotente (status applied barra reprocessar), 1x so.
     // Vitoria +50, empate +20, derrota +10 coins.
-    const coinsEarned = result === 'win' ? 50 : result === 'draw' ? 20 : 10;
-    const diamondsEarned = result === 'win' ? 2 : result === 'draw' ? 1 : 0;
+    const coinsEarned = 0; // v3.68 ouro so missao/evento/diaria
+    const diamondsEarned = 0;
     p.coins += coinsEarned; p.diamonds += diamondsEarned;
     const mis = ensureMissionDay(p); // dia da aplicacao (SP)
     mis.play += 1;
