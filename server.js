@@ -58,7 +58,7 @@
 //   servidor -> {t:"opponent_left"} | {t:"room_closed", message}
 // v2.02 RANQUEADO + GOOGLE (camada competitiva isolada, sem tocar
 // fisica/salas/reconexao): contas com token/recovery (hash), fila
-// por proximidade, 5 patentes, +30/-30/0, abandono, historico/
+// por proximidade, 5 patentes, +15/-15/0, abandono, historico/
 // ranking/conquistas/auditoria, barreira de saida de bola online
 // (igual ao offline) e login Google (sub validado via JWKS;
 // navegador do sistema + codigo de uso unico, sem segredo no
@@ -1222,7 +1222,7 @@ class Match {
 // servidor (fim de partida ou abandono confirmado); casual, convite
 // e bot nunca alteram. Sem temporada/reset/decay: progresso
 // permanente. Patentes: Bronze 0-119, Prata 120-419, Ouro 420-1019,
-// Diamante 1020-2019, Mestre 2020+. Vitoria +30, derrota -30
+// Diamante 1020-2019, Mestre 2020+. Vitoria +15, derrota -15
 // (piso 0), empate 0, sem teto.
 // Persistencia em JSON (load/save isolados p/ migrar p/ banco
 // depois). AVISO HONESTO: o filesystem da Guara pode nao persistir
@@ -2526,7 +2526,7 @@ function applyRankedMatch(matchId) {
     const p = players[i], opp = players[1 - i];
     const result = winnerSide === -1 ? 'draw' : winnerSide === i ? 'win' : 'loss';
     const before = p.points;
-    const nominal = result === 'win' ? 30 : result === 'loss' ? -30 : 0;
+    const nominal = result === 'win' ? 15 : result === 'loss' ? -15 : 0; // pontos15v383 (Lucas)
     const after = Math.max(0, before + nominal); // piso 0, sem teto
     const delta = after - before; // delta real (auditoria soma = pontos)
     p.points = after;
@@ -2696,7 +2696,7 @@ function queueEstimateMs() {
 function queueRangeForWait(waitSec) {
   return null; // v2.73: matchmaking ranqueado TOTALMENTE ABERTO
   // (ordem do Lucas): qualquer elo/pontuacao pareia com qualquer
-  // um, sem faixa. Pontos +30/-30 mantidos.
+  // um, sem faixa. Pontos +15/-15 (pontos15v383).
 }
 function sendQueueState(client, state, message, entry) {
   const now = Date.now();
@@ -4318,7 +4318,7 @@ function destroyRoom(room, message) {
 // v3.21 desistir321 (Lucas): desistir no online. Servidor
 // valida sala + partida ativa + lado de quem pediu; encerra
 // p/ os dois com match_end reason=forfeit. Ranqueada: derrota
-// -30 de quem desistiu, vitoria +30 do adversario (mesmo
+// -15 de quem desistiu, vitoria +15 do adversario (mesmo
 // finalizeRankedMatch do abandono, idempotente). Casual: sem
 // pontos, so registro W/L. Pedido fora de partida = ignorado.
 function handleForfeit(client) {
@@ -4698,7 +4698,7 @@ function homePage() {
     '<div class="grid">' +
     '<div class="feat"><b>⚽ Salas online</b><p>Crie sala pública ou privada ' +
     'com código e chame um amigo para o duelo.</p></div>' +
-    '<div class="feat"><b>🏆 Ranqueada</b><p>Vitória +30, derrota −30. ' +
+    '<div class="feat"><b>🏆 Ranqueada</b><p>Vitória +15, derrota −15. ' +
     'Ranking mundial, histórico e conquistas.</p></div>' +
     '<div class="feat"><b>🤖 Partida rápida</b><p>Treine contra o bot e ' +
     'domine SINGLE, DB e paradinha.</p></div>' +
@@ -4801,7 +4801,7 @@ function termsPage() { // v3.51 termos completos + termos detalhados v3.54
     li('O nome de jogador é escolhido na criação da conta e pode ser alterado apenas uma vez depois disso. Nomes ofensivos, enganosos ou que imitem a equipe do jogo podem ser alterados ou punidos.') +
     li('Menores de idade devem jogar com conhecimento e acompanhamento do responsável.') +
     '</ul><h2>3. Regras de jogo e ranqueada</h2><ul>' +
-    li('Patentes: Bronze (0–119), Prata (120–419), Ouro (420–1.019), Diamante (1.020–2.019) e Mestre (2.020+). Vitória ranqueada validada vale +30 pontos, derrota −30 (piso 0) e empate 0.') +
+    li('Patentes: Bronze (0–119), Prata (120–419), Ouro (420–1.019), Diamante (1.020–2.019) e Mestre (2.020+). Vitória ranqueada validada vale +15 pontos, derrota −15 (piso 0) e empate 0.') +
     li('Somente o servidor valida resultados, pontos, recompensas e itens. Abandonar ou desistir de partida ranqueada conta como derrota; o adversário recebe a vitória.') +
     li('Partidas casuais, offline e contra o computador não alteram pontos de patente.') +
     li('O pareamento ranqueado pode colocar jogadores de qualquer patente um contra o outro.') +
@@ -5272,7 +5272,7 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   CLUB_SHIELDS, validateClubName, normalizeClubs, clubView,
   rankingV250Payload, publicProfileOf, syncPlayerXp, // v2.74
   rankedDb: () => rankedDb, Match, ACTION_R, COLLISION_R,
-  handleForfeit, createRoom, joinRoom, startRoomMatch, rooms: () => rooms, // v3.21 desistir321/salaPublica321 (teste)
+  handleForfeit, createRoom, joinRoom, startRoomMatch, applyRankedMatch, // pontos15v383 (teste) rooms: () => rooms, // v3.21 desistir321/salaPublica321 (teste)
   CLAIM_PENDING_MS, ACTION_HISTORY_MS, ACTION_HISTORY_MAX, // v2.48 fisica = offline
   // v2.27 performance (teste unitario/integracao)
   wsFrame, sortedPlayers, invalidateSortedPlayers, positionOf,

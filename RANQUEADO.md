@@ -13,7 +13,7 @@ existente, sem reconstruir gameplay nem alterar física.
 | Diamante | 1.020 – 2.019 |
 | Mestre   | 2.020 ou mais |
 
-- Vitória validada: **+30**. Derrota validada: **−30** (piso 0).
+- Vitória validada: **+15**. Derrota validada: **−15** (piso 0).
   Empate validado: **0**. Sem teto de pontos.
 - Promoção/rebaixamento automáticos; pontos preservados entre
   patentes. Progressão permanente: sem temporadas, sem reset,
@@ -52,7 +52,7 @@ existente, sem reconstruir gameplay nem alterar física.
 - **Validação**: resultado processado 1x por `matchId`, com
   placar e eventos de gol do servidor; inconclusivo não
   distribui pontos. Abandono confirmado (saída voluntária ou
-  graça de reconexão de 30 s expirada) = −30/+30; queda dentro
+  graça de reconexão de 30 s expirada) = −15/+15; queda dentro
   da graça reconecta na mesma partida sem duplicar nada.
   Falha do servidor não inventa vencedor.
 - **Auditoria**: toda alteração de pontos gera registro
