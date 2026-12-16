@@ -1577,12 +1577,12 @@ const COSMETIC_CATALOG = {
   celeb_cosmica: { type: 'celebration', diamonds: 750 },
   celeb_lendaria: { type: 'celebration', diamonds: 750 },
   celeb_mestre: { type: 'celebration', master: true }, // v3.33
-  portal_azul: { type: 'portal', coins: 3500 },
-  portal_roxo: { type: 'portal', diamonds: 180 },
-  portal_cosmico: { type: 'portal', diamonds: 950 },
-  portal_fogo: { type: 'portal', diamonds: 180 },
-  portal_eletrico: { type: 'portal', diamonds: 180 },
-  portal_dourado: { type: 'portal', diamonds: 450 },
+  portal_azul: { type: 'portal', coins: 150 }, // COMUM v4.25
+  portal_roxo: { type: 'portal', coins: 300 }, // RARA v4.25
+  portal_cosmico: { type: 'portal', diamonds: 600 }, // MITICA v4.25
+  portal_fogo: { type: 'portal', diamonds: 150 }, // EPICA v4.25
+  portal_eletrico: { type: 'portal', diamonds: 150 }, // EPICA v4.25
+  portal_dourado: { type: 'portal', diamonds: 350 }, // LENDARIA v4.25
   portal_mestre: { type: 'portal', master: true }, // v3.33
   // v3.05 banners equipaveis (2 por raridade): fundo do nome no
   // lobby, perfil, perfil publico e linha do ranking global.
