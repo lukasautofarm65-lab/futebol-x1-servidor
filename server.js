@@ -1326,7 +1326,13 @@ const SKIN_CATALOG = {
   // v4.04 skinPadraoBranca404 (Lucas): skin padrao BRANCA lisa,
   // sem nada, de quem cria conta. Nao e item de loja/inventario:
   // free/defaultOnly (compra recusada, equipar liberado).
-  skin_padrao_branca: { free: true, defaultOnly: true },
+  skin_padrao_branca: { free: true, defaultOnly: true }, // legado v4.04
+  // v4.06 skinsPadraoListras406 (Lucas): padrao listrada
+  // horizontal branco+cor; conta nova nasce com uma delas.
+  // Fora da loja/inventario (defaultOnly, compra recusada).
+  skin_padrao_azul: { free: true, defaultOnly: true },
+  skin_padrao_preta: { free: true, defaultOnly: true },
+  skin_padrao_vermelha: { free: true, defaultOnly: true },
   // v3.08 skins de times + Mestre; v4.04 Botafogo vira COMUM
   // compravel (quem ja tinha mantem a posse).
   time_botafogo: { coins: 1500 }, // Botafogo COMUM
@@ -1424,7 +1430,51 @@ const LEGACY_SKIN_PRICES = {
 // antigo. Conquista/Mestre/iniciais sem custo nao reembolsam
 // (Mestre e preservada). Idempotente: as antigas saem da posse
 // na migracao, entao rodar de novo nao reembolsa outra vez.
-const STARTER_SKIN = 'skin_padrao_branca'; // v4.04 padrao branca
+// v4.06 skinsPadraoListras406: variantes padrao da conta
+const DEFAULT_SKINS406 = ['skin_padrao_azul',
+  'skin_padrao_preta', 'skin_padrao_vermelha'];
+const isDefaultSkin406 = id =>
+  DEFAULT_SKINS406.includes(id) || id === 'skin_padrao_branca';
+function randomDefaultSkin406(exclude) {
+  const pool = DEFAULT_SKINS406.filter(id => id !== exclude);
+  return pool[crypto.randomInt(pool.length)];
+}
+// Garante a variante padrao da conta (sorteia 1x e guarda em
+// player.defaultSkin); branca lisa v4.04/invalida migra pra
+// ela. Quem tem skin de verdade equipada nao muda.
+function ensureDefaultSkin406(player) {
+  if (!DEFAULT_SKINS406.includes(player.defaultSkin))
+    player.defaultSkin =
+      DEFAULT_SKINS406.includes(player.equippedSkin)
+        ? player.equippedSkin : randomDefaultSkin406();
+  if (!Array.isArray(player.skinsOwned)) player.skinsOwned = [];
+  player.skinsOwned = player.skinsOwned.filter(id =>
+    !isDefaultSkin406(id) || id === player.defaultSkin);
+  if (!player.skinsOwned.includes(player.defaultSkin))
+    player.skinsOwned.unshift(player.defaultSkin);
+  if (isDefaultSkin406(player.equippedSkin) ||
+      !canEquipSkin378(player, player.equippedSkin))
+    player.equippedSkin = player.defaultSkin;
+  return player.defaultSkin;
+}
+// Cores da partida: dois sem skin (so padrao) NUNCA da mesma
+// cor. Ja diferentes = mantem; iguais/legado = sorteia par
+// distinto. Com skin de verdade de um lado, nada muda.
+function matchSkins406(skinA, skinB) {
+  const a = isDefaultSkin406(skinA) || !skinA;
+  const b = isDefaultSkin406(skinB) || !skinB;
+  if (!a || !b) return [skinA || null, skinB || null];
+  if (DEFAULT_SKINS406.includes(skinA) &&
+      DEFAULT_SKINS406.includes(skinB) && skinA !== skinB)
+    return [skinA, skinB];
+  const pool = DEFAULT_SKINS406.slice();
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return [pool[0], pool[1]];
+}
+const STARTER_SKIN = 'skin_padrao_azul'; // v4.06 fallback
 function migrateLegacySkins(player, auditIn) {
   if (!Array.isArray(player.skinsOwned)) player.skinsOwned = [];
   const audit = Array.isArray(auditIn) ? auditIn : [];
@@ -1449,13 +1499,12 @@ function migrateLegacySkins(player, auditIn) {
     }
   }
   player.skinsOwned = kept;
-  if (!player.skinsOwned.includes(STARTER_SKIN))
-    player.skinsOwned.unshift(STARTER_SKIN);
+  ensureDefaultSkin406(player); // v4.06 variante da conta
   if ((player.points || 0) >= 2020 &&
       !player.skinsOwned.includes('mestre'))
     player.skinsOwned.push('mestre');
   if (!canEquipSkin378(player, player.equippedSkin))
-    player.equippedSkin = STARTER_SKIN;
+    player.equippedSkin = player.defaultSkin;
   if (removed.length) {
     player.coins = (player.coins || 0) + refundCoins;
     player.diamonds = (player.diamonds || 0) + refundDiamonds;
@@ -2325,7 +2374,9 @@ function createAccount(name, google) {
     achievements: {}, history: [], recentMatches: [],
     evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
-    skinsOwned: [STARTER_SKIN], equippedSkin: STARTER_SKIN,
+    // v4.06: conta nova nasce com uma padrao listrada sorteada
+    defaultSkin: randomDefaultSkin406(),
+    skinsOwned: [], equippedSkin: null,
     cosmeticsOwned: ['ball_classica', 'celeb_confetes'], // v3.81
     equippedCosmetics: Object.assign({}, COSMETIC_DEFAULTS),
     favorites: [],
@@ -2428,6 +2479,7 @@ function profileOf(player) {
     coins: player.coins, diamonds: player.diamonds,
     skinsOwned: player.skinsOwned.slice(),
     equippedSkin: player.equippedSkin,
+    defaultSkin: player.defaultSkin || null, // v4.06
     cosmeticsOwned: (player.cosmeticsOwned || []).slice(),
     equippedCosmetics: Object.assign({}, player.equippedCosmetics),
     favorites: (player.favorites || []).slice(),
@@ -2684,7 +2736,8 @@ function recordCasualMatch(room, score, reason, forfeitSide) { // v3.21 desistir
     pushRecentMatch(p, { matchId, mode: 'online', oppId: opp.id,
       oppName: clients[1 - i].name || opp.name,
       oppRankName: rankNameFor(opp.points),
-      oppSkin: opp.equippedSkin || null,
+      oppSkin: (room.matchSkins406 &&
+        room.matchSkins406[1 - i]) || opp.equippedSkin || null,
       score: [score[i], score[1 - i]], result, at, delta: 0 });
   }
   saveRankedDb();
@@ -3188,9 +3241,15 @@ function sendAuthOk(client, player, extra) {
         opponentRankName: room.ranked.ranksAtStart[1 - i],
         opponentPoints: room.ranked.pointsAtStart[1 - i],
         opponentId: room.ranked.ids[1 - i],
-        opponentSkin: (opp && SKIN_CATALOG[opp.equippedSkin])
-          ? opp.equippedSkin : null,
-        opponentLoadout: loadoutOf(room.players[1 - i]),
+        mySkin: (room.matchSkins406 && room.matchSkins406[i]) || null,
+        opponentSkin: (room.matchSkins406 &&
+            room.matchSkins406[1 - i]) ||
+          ((opp && SKIN_CATALOG[opp.equippedSkin])
+            ? opp.equippedSkin : null),
+        opponentLoadout: Object.assign(
+          loadoutOf(room.players[1 - i]),
+          { skin: (room.matchSkins406 &&
+              room.matchSkins406[1 - i]) || null }),
         ballId: room.match.ballId || null, // v3.33
         score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
@@ -3599,7 +3658,7 @@ function handleRankMessage(client, msg) {
         return rankError(client, 'skin_unknown', 'Skin desconhecida.');
       if (cost.defaultOnly) // v4.04 branca nao esta a venda
         return rankError(client, 'skin_default_only',
-          'Essa é a skin padrão branca da conta, não está à venda.');
+          'Essa é a skin padrão da conta, não está à venda.');
       if (cost.master)
         return rankError(client, 'skin_master_only',
           'Essa skin é exclusiva de quem alcança Mestre (2.020 pts).');
@@ -3729,7 +3788,9 @@ function handleRankMessage(client, msg) {
       if (!canEquipSkin378(player, skin))
         return rankError(client, 'skin_not_owned',
           'Você ainda não tem essa skin.');
-      player.equippedSkin = skin;
+      // v4.06: desequipar volta pra variante da conta
+      player.equippedSkin = isDefaultSkin406(skin)
+        ? ensureDefaultSkin406(player) : skin;
       scheduleSaveRankedDb(); // v2.27 cosmetico coalescido
       return sendWallet(client, player);
     }
@@ -4308,6 +4369,10 @@ function handleMatchEmoji(client, msg) {
     if (p && !p.gone) wsSend(p.socket, out);
 }
 function startRoomMatch(room) {
+  // v4.06: lado aleatorio tambem no casual online (ranqueada
+  // ja sorteava no pareamento; revanche sorteia de novo)
+  if (!room.ranked && crypto.randomInt(2) === 1)
+    room.players.reverse();
   const [a, b] = room.players;
   recordRecentOpponents(a.accountId, b.accountId); // v2.66
   const m = new Match(a, b);
@@ -4331,12 +4396,19 @@ function startRoomMatch(room) {
         opponentPoints: room.ranked.pointsAtStart[1 - side],
         opponentId: room.ranked.ids[1 - side] } : {};
   const loadA = loadoutOf(a), loadB = loadoutOf(b);
+  // v4.06: dois sem skin = cores padrao diferentes, nunca iguais
+  const [skinA406, skinB406] = matchSkins406(loadA.skin, loadB.skin);
+  room.matchSkins406 = [skinA406, skinB406];
+  if (room.ranked) room.ranked.skinsAtStart = [skinA406, skinB406];
+  loadA.skin = skinA406; loadB.skin = skinB406;
   m.ballId = room.ranked ? rankedBall333(a, b) : null; // v3.33
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
-    opponentSkin: loadB.skin, opponentLoadout: loadB, ballId: m.ballId,
+    mySkin: skinA406, opponentSkin: skinB406,
+    opponentLoadout: loadB, ballId: m.ballId,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
-    opponentSkin: loadA.skin, opponentLoadout: loadA, ballId: m.ballId,
+    mySkin: skinB406, opponentSkin: skinA406,
+    opponentLoadout: loadA, ballId: m.ballId,
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
@@ -4554,8 +4626,10 @@ function lobbyOnlineCount() {
 // global (avatar skin sem letra + nome sobre banner no cliente).
 function chatSkinBanner325(accountId) {
   const pl = accountId ? rankedDb.players[accountId] : null;
-  const skin = (pl && SKIN_CATALOG[pl.equippedSkin])
-    ? pl.equippedSkin : STARTER_SKIN; // v4.04
+  const skin = (pl && SKIN_CATALOG[pl.equippedSkin] &&
+      !isDefaultSkin406(pl.equippedSkin))
+    ? pl.equippedSkin
+    : (pl ? ensureDefaultSkin406(pl) : STARTER_SKIN); // v4.06
   const b = pl && pl.equippedCosmetics && pl.equippedCosmetics.banner;
   const banner = (b && COSMETIC_CATALOG[b] &&
     COSMETIC_CATALOG[b].type === 'banner') ? b : 'banner_botafogo';
@@ -5307,7 +5381,9 @@ module.exports = { rankIdxFor, rankNameFor, validateRankName,
   queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
   // v2.04 (teste unitario)
   MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, STARTER_SKIN,
-  canEquipSkin378, migrateLegacySkins, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
+  canEquipSkin378, migrateLegacySkins, DEFAULT_SKINS406,
+  isDefaultSkin406, randomDefaultSkin406,
+  ensureDefaultSkin406, matchSkins406, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
   freshMissions, missionsView, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
