@@ -338,6 +338,7 @@ class Match {
     this.koActive = true;
     this.koUntil = Date.now() + KO_COUNTDOWN_MS;
     this.goalEvents = []; // p/ registro da partida ranqueada
+    this.trailSide414 = -1; // v4.14: lado do ultimo chute/passe (autor do rastro)
     // v2.24 SEQUENCIA DE GOL profissional: estado unico
     // CELEBRATING por exatamente 2s — bola parada dentro da
     // rede, relogio pausado, sem chute/deteccao; depois
@@ -400,6 +401,7 @@ class Match {
       p.lastSeq = keep[i].ls; p.lastInputAt = keep[i].li;
       p.input.kp = keep[i].kp; p.input.pp = keep[i].pp; });
     this.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0, wind: false };
+    this.trailSide414 = -1; // v4.14 reset limpa o autor do rastro
     this.actionHistory.head = 0; this.actionHistory.count = 0;
     this._goalScorer = -1;
     // v2.30: quem sofreu o gol sai; barreira/contagem de 3s
@@ -556,6 +558,7 @@ class Match {
     const c = this.clients[side], b = this.ball;
     if (c && !c.gone) wsSend(c.socket, { t: 'kick_reject', st: Math.round(this._tickAt || Date.now()), // v2.49 posicao e do ultimo tick
       tick: this.tick, id: id | 0, power, reason: reason || 'invalid',
+      trailSide: this.trailSide414, // v4.14 autor oficial (desfaz predicao)
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
     const nowR = Date.now();
@@ -607,6 +610,7 @@ class Match {
       p.kickPresses = Math.max(p.kickPresses, pressId);
       if (p.pendingKickClaim && p.pendingKickClaim.id === pressId)
         p.pendingKickClaim = null; }
+    this.trailSide414 = side; // v4.14 autor oficial do rastro
     this.broadcastKick(side, Math.round(eff), pressId);
     return eff;
   }
@@ -910,7 +914,7 @@ class Match {
     // "agora"); o cliente extrapola o horizonte a partir dai sem
     // erro de ate 1 tick.
     const phase = Math.min(1.5, (this._acc + (Date.now() - this._last)) / (1000 / TICK_HZ));
-    this.broadcast({ t: 'kick', side, power, id: id | 0, st: Math.round(this._tickAt || Date.now()), // v2.49 idem: extrapolar da fronteira do tick
+    this.broadcast({ t: 'kick', side, power, id: id | 0, trailSide: side, st: Math.round(this._tickAt || Date.now()), // v2.49 idem: extrapolar da fronteira do tick
       tick: +(this.tick + phase).toFixed(3),
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1),
               vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) } });
@@ -1026,6 +1030,7 @@ class Match {
       ko: { side: this.koSide, active: koOn,
             leftMs: koOn ? Math.max(0, this.koUntil - koNow) : 0 },
       ball: { x: +b.x.toFixed(1), y: +b.y.toFixed(1), vx: +b.vx.toFixed(1), vy: +b.vy.toFixed(1) },
+      trailSide: this.trailSide414, // v4.14 autor do rastro (reconexao)
       players: this.players.map(p => ({ x: +p.x.toFixed(1), y: +p.y.toFixed(1),
                                          vx: +p.vx.toFixed(1), vy: +p.vy.toFixed(1),
                                          // v2.16: input aplicado p/ o cliente prever o rival
@@ -3252,6 +3257,7 @@ function sendAuthOk(client, player, extra) {
           { skin: (room.matchSkins406 &&
               room.matchSkins406[1 - i]) || null }),
         ballId: room.match.ballId || null, // v3.33
+        trailSide: room.match.trailSide414, // v4.14
         score: room.match.score, timeLeft: +room.match.timeLeft.toFixed(2),
         goldenGoal: room.match.goldenGoal, tick: room.match.tick,
         seqBase: Math.max(mp.ack || 0, mp.lastSeq || 0),
@@ -4273,6 +4279,7 @@ function joinRoom(client, room, viaCode) {
           opponentSkin: loadoutOf(room.players[1 - i]).skin,
           opponentLoadout: loadoutOf(room.players[1 - i]),
         ballId: room.match.ballId || null, // v3.33
+          trailSide: room.match.trailSide414, // v4.14
           roomId: room.id, resumed: true, koSide: room.match.koSide,
           koLeftMs: room.match.koLeftMs(),
           ...(room.ranked ? { ranked: true, matchId: room.ranked.matchId,
@@ -4405,11 +4412,11 @@ function startRoomMatch(room) {
   m.ballId = room.ranked ? rankedBall333(a, b) : null; // v3.33
   wsSend(a.socket, { t: 'matched', side: 0, opponent: b.name, roomId: room.id,
     mySkin: skinA406, opponentSkin: skinB406,
-    opponentLoadout: loadB, ballId: m.ballId,
+    opponentLoadout: loadB, ballId: m.ballId, trailSide: m.trailSide414, // v4.14
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(0) });
   wsSend(b.socket, { t: 'matched', side: 1, opponent: a.name, roomId: room.id,
     mySkin: skinB406, opponentSkin: skinA406,
-    opponentLoadout: loadA, ballId: m.ballId,
+    opponentLoadout: loadA, ballId: m.ballId, trailSide: m.trailSide414, // v4.14
     koSide: m.koSide, koMs: KO_COUNTDOWN_MS, ...rankedExtra(1) });
   touch(room);
   console.log('partida iniciada na sala', room.code + ':', a.name, 'vs', b.name);
