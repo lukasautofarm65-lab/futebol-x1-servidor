@@ -1461,7 +1461,11 @@ function migrateLegacySkins(player, auditIn) {
 const COSMETIC_TYPES = ['ball', 'trail', 'emoji', 'celebration', 'portal', 'banner'];
 const COSMETIC_CATALOG = {
   ball_arena: { type: 'ball', free: true },
-  ball_classica: { type: 'ball', coins: 1000 },
+  // v3.81 (Lucas): Bola Classica NAO e skin nem item de loja/
+  // inventario - e a bola padrao preta/branca de quem nao tem
+  // skin de bola. free/defaultOnly: sem preco (compra recusada),
+  // normalize concede/mantem equipada, conta nova nasce com ela.
+  ball_classica: { type: 'ball', free: true, defaultOnly: true },
   ball_tecnologica: { type: 'ball', coins: 2500 },
   ball_flamejante: { type: 'ball', diamonds: 120 },
   ball_eletrica: { type: 'ball', diamonds: 120 },
@@ -1524,7 +1528,7 @@ const COSMETIC_CATALOG = {
   banner_barcelona: { type: 'banner', diamonds: 500 }, // Barcelona MÍTICA
   banner_mestre: { type: 'banner', master: true }, // v3.08 exclusivo Mestre 2020+
 };
-const COSMETIC_DEFAULTS = { ball: 'ball_arena', trail: null,
+const COSMETIC_DEFAULTS = { ball: 'ball_classica', trail: null, // v3.81 padrao
   emoji: null, celebration: 'celeb_confetes', portal: null,
   banner: 'banner_botafogo' };
 function cosmeticPrice(item) {
@@ -2284,7 +2288,7 @@ function createAccount(name, google) {
     evolution: [{ at: now, points: 0 }],
     coins: START_COINS, diamonds: START_DIAMONDS, // v2.04
     skinsOwned: [STARTER_SKIN], equippedSkin: STARTER_SKIN,
-    cosmeticsOwned: ['ball_arena', 'celeb_confetes'],
+    cosmeticsOwned: ['ball_classica', 'celeb_confetes'], // v3.81
     equippedCosmetics: Object.assign({}, COSMETIC_DEFAULTS),
     favorites: [],
     friends: [],
@@ -4220,8 +4224,8 @@ const BALL_RARITY333 = { ball_arena: 0, ball_classica: 0,
   ball_lendaria: 3, ball_cosmica: 4, ball_edicao: 4,
   ball_mestre: 4 };
 function rankedBall333(a, b) {
-  const ba = loadoutOf(a).ball || 'ball_arena';
-  const bb = loadoutOf(b).ball || 'ball_arena';
+  const ba = loadoutOf(a).ball || 'ball_classica'; // v3.81
+  const bb = loadoutOf(b).ball || 'ball_classica';
   return (BALL_RARITY333[bb] || 0) > (BALL_RARITY333[ba] || 0) ? bb : ba;
 }
 function loadoutOf(client) {
