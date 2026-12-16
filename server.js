@@ -4820,7 +4820,12 @@ function termsPage() { // v3.51 termos completos
     li('Saldos, preços e recompensas gratuitas podem ser ajustados, corrigidos ou removidos em caso de erro, abuso ou balanceamento.') +
     '</ul><h2>7. Compras (quando disponíveis)</h2>' +
     '<p>Se compras forem oferecidas, o preço final será mostrado ' +
-    'antes da confirmação. Compras de itens virtuais são para uso ' +
+    'antes da confirmação. Nosso compromisso: os diamantes ' +
+    'comprados são entregues na conta do jogador imediatamente ' +
+    'após a confirmação do pagamento pelo meio de pagamento ' +
+    'oficial; se a entrega não ocorrer, o jogador pode pedir ' +
+    'pelo suporte a entrega ou o reembolso do valor pago. ' +
+    'Compras de itens virtuais são para uso ' +
     'no jogo. Pedidos de reembolso podem ser feitos pelo suporte ' +
     'e serão analisados conforme a legislação brasileira, ' +
     'incluindo o direito de arrependimento quando aplicável. ' +
@@ -4835,8 +4840,9 @@ function termsPage() { // v3.51 termos completos
     'por falhas técnicas, migrações ou encerramento de serviços ' +
     'de terceiros, apesar dos esforços razoáveis de preservação.</p>' +
     '<h2>9. Encerramento do jogo ou de recursos</h2>' +
-    '<p style="font-size:.85em;line-height:1.55">O X1 ARENA é ' +
-    'oferecido sem garantia de continuidade. O jogo, seus ' +
+    '<p style="font-size:.85em;line-height:1.55">O X1 ARENA foi ' +
+    'criado com auxílio de inteligência artificial e é oferecido ' +
+    'sem garantia de continuidade. O jogo, seus ' +
     'servidores, modos, rankings, eventos ou qualquer recurso ' +
     'podem ser suspensos, alterados ou encerrados a qualquer ' +
     'momento, com ou sem aviso prévio, por decisão do ' +
@@ -4844,7 +4850,9 @@ function termsPage() { // v3.51 termos completos
     'financeiros. Nesse caso, contas, patentes, pontos, moedas, ' +
     'diamantes e itens virtuais podem deixar de estar ' +
     'disponíveis, sem indenização ou compensação pela perda de ' +
-    'progresso ou de itens obtidos gratuitamente, ressalvados ' +
+    'progresso, de itens obtidos gratuitamente ou de valores ' +
+    'gastos voluntariamente em itens virtuais já entregues e ' +
+    'utilizados no jogo, ressalvados ' +
     'os direitos que a legislação brasileira garante ao ' +
     'consumidor e que não podem ser afastados por estes termos, ' +
     'incluindo, quando aplicável, o tratamento de valores pagos ' +
