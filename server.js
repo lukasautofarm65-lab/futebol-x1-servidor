@@ -1713,14 +1713,26 @@ function shopView(player, at) {
       target: def.target, label: def.label })),
   };
 }
+// missoesDia403 (Lucas): 6 missoes ranqueadas/dia, total
+// 200 de ouro/dia; mais ouro nas mais dificeis (ganhe20=70,
+// jogue20=50, demais 20). Reset 00:00 America/Sao_Paulo
+// (dayKey/ensureMissionDay abaixo).
 const MISSION_DEFS = [
-  { id: 'play1', key: 'play', target: 1, reward: { coins: 40, diamonds: 0 },
-    desc: 'Jogue 1 partida ranqueada' },
-  { id: 'win1', key: 'win', target: 1, reward: { coins: 80, diamonds: 0 },
-    desc: 'Vença 1 partida ranqueada' },
-  { id: 'goals3', key: 'goals', target: 3, reward: { coins: 0, diamonds: 5 },
-    desc: 'Marque 3 gols em partidas ranqueadas' },
+  { id: 'play10', key: 'play', target: 10, reward: { coins: 20, diamonds: 0 },
+    desc: 'Jogue 10 partidas ranqueadas' },
+  { id: 'win10', key: 'win', target: 10, reward: { coins: 20, diamonds: 0 },
+    desc: 'Ganhe 10 partidas ranqueadas' },
+  { id: 'goals10', key: 'goals', target: 10, reward: { coins: 20, diamonds: 0 },
+    desc: 'Marque 10 gols na ranqueada' },
+  { id: 'play20', key: 'play', target: 20, reward: { coins: 50, diamonds: 0 },
+    desc: 'Jogue 20 partidas ranqueadas' },
+  { id: 'win20', key: 'win', target: 20, reward: { coins: 70, diamonds: 0 },
+    desc: 'Ganhe 20 partidas ranqueadas' },
+  { id: 'goals20', key: 'goals', target: 20, reward: { coins: 20, diamonds: 0 },
+    desc: 'Marque 20 gols na ranqueada' },
 ];
+const MISSION_TOTAL_COINS403 =
+  MISSION_DEFS.reduce((a, d) => a + d.reward.coins, 0); // 200
 // Dia civil America/Sao_Paulo (missoes/diaria resetam a meia-
 // noite de SP). Intl com fuso; sem ICU de fuso, UTC-3 fixo
 // (Brasil sem horario de verao desde 2019: equivalente).
@@ -1754,6 +1766,7 @@ function ensureMissionDay(player, at) {
 function missionsView(player) {
   const m = ensureMissionDay(player);
   return { day: m.day, play: m.play, win: m.win, goals: m.goals,
+    totalCoins: MISSION_TOTAL_COINS403, // missoesDia403: 200/dia
     claimed: m.claimed.slice(),
     list: MISSION_DEFS.map(d => ({
       id: d.id, desc: d.desc, target: d.target,
@@ -5296,7 +5309,8 @@ if (require.main === module)
 module.exports = { rankIdxFor, rankNameFor, validateRankName,
   queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
   // v2.04 (teste unitario)
-  MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, MISSION_DEFS, dayKey, prevDayKey,
+  MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
+  freshMissions, missionsView, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
   // v2.11 loja (teste unitario)
