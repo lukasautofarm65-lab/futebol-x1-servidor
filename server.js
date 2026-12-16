@@ -1323,8 +1323,13 @@ function applyWalletFloor(player) { // toda entrada: diamantes no minimo 5.000
 // venda. Ids legados preservados (neon/ouro/fogo/branco/
 // listras): quem ja tinha continua tendo, sem tirar nada.
 const SKIN_CATALOG = {
-  // v3.08: so skins de times + Mestre; Botafogo e a padrao gratis
-  time_botafogo: { free: true }, // Botafogo COMUM (padrao)
+  // v4.04 skinPadraoBranca404 (Lucas): skin padrao BRANCA lisa,
+  // sem nada, de quem cria conta. Nao e item de loja/inventario:
+  // free/defaultOnly (compra recusada, equipar liberado).
+  skin_padrao_branca: { free: true, defaultOnly: true },
+  // v3.08 skins de times + Mestre; v4.04 Botafogo vira COMUM
+  // compravel (quem ja tinha mantem a posse).
+  time_botafogo: { coins: 1500 }, // Botafogo COMUM
   time_fluminense: { coins: 1500 }, // Fluminense COMUM
   time_palmeiras: { coins: 3500 }, // Palmeiras RARA
   time_corinthians: { coins: 3500 }, // Corinthians RARA
@@ -1342,7 +1347,8 @@ const SKIN_CATALOG = {
 // cliente; quem nao tem 2020+ volta a nao poder equipar.
 const MASTER_SKIN_TRIAL378 = true;
 function canEquipSkin378(player, skin) {
-  return player.skinsOwned.includes(skin) ||
+  return !!(SKIN_CATALOG[skin] && SKIN_CATALOG[skin].defaultOnly) ||
+    player.skinsOwned.includes(skin) ||
     (MASTER_SKIN_TRIAL378 && skin === 'mestre');
 }
 // v3.86 emojiTrial386 (Lucas): emoji Mestre liberado p/ qualquer
@@ -1418,7 +1424,7 @@ const LEGACY_SKIN_PRICES = {
 // antigo. Conquista/Mestre/iniciais sem custo nao reembolsam
 // (Mestre e preservada). Idempotente: as antigas saem da posse
 // na migracao, entao rodar de novo nao reembolsa outra vez.
-const STARTER_SKIN = 'time_botafogo'; // v3.08 padrao
+const STARTER_SKIN = 'skin_padrao_branca'; // v4.04 padrao branca
 function migrateLegacySkins(player, auditIn) {
   if (!Array.isArray(player.skinsOwned)) player.skinsOwned = [];
   const audit = Array.isArray(auditIn) ? auditIn : [];
@@ -3603,6 +3609,9 @@ function handleRankMessage(client, msg) {
       const cost = SKIN_CATALOG[skin];
       if (!cost)
         return rankError(client, 'skin_unknown', 'Skin desconhecida.');
+      if (cost.defaultOnly) // v4.04 branca nao esta a venda
+        return rankError(client, 'skin_default_only',
+          'Essa é a skin padrão branca da conta, não está à venda.');
       if (cost.master)
         return rankError(client, 'skin_master_only',
           'Essa skin é exclusiva de quem alcança Mestre (2.020 pts).');
@@ -4558,7 +4567,7 @@ function lobbyOnlineCount() {
 function chatSkinBanner325(accountId) {
   const pl = accountId ? rankedDb.players[accountId] : null;
   const skin = (pl && SKIN_CATALOG[pl.equippedSkin])
-    ? pl.equippedSkin : 'time_botafogo';
+    ? pl.equippedSkin : STARTER_SKIN; // v4.04
   const b = pl && pl.equippedCosmetics && pl.equippedCosmetics.banner;
   const banner = (b && COSMETIC_CATALOG[b] &&
     COSMETIC_CATALOG[b].type === 'banner') ? b : 'banner_botafogo';
@@ -5309,7 +5318,8 @@ if (require.main === module)
 module.exports = { rankIdxFor, rankNameFor, validateRankName,
   queueRangeForWait, verifyIntegrity, applyRankedMatch, RANKS,
   // v2.04 (teste unitario)
-  MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
+  MIN_CLIENT_VERSION, KO_COUNTDOWN_MS, SKIN_CATALOG, STARTER_SKIN,
+  canEquipSkin378, migrateLegacySkins, MISSION_DEFS, MISSION_TOTAL_COINS403, ensureMissionDay,
   freshMissions, missionsView, dayKey, prevDayKey,
   isOffensiveText, maskProfanity, normalizePlayer, profileOf,
   queueEstimateMs,
